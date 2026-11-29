@@ -1,0 +1,603 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs::File,
+    io::Read,
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{MAX_DETAIL, MAX_EVENTS, normalize_guid};
+
+pub const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RAW_EVENTS: usize = 20_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SysmonProcess {
+    pub guid: String,
+    pub image: String,
+    pub sha256: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSysmonEvent {
+    id: u16,
+    timestamp: String,
+    process_guid: String,
+    parent_process_guid: Option<String>,
+    fields: BTreeMap<String, String>,
+}
+
+pub fn read_xml_file(path: &Path) -> Result<String> {
+    let meta = path
+        .metadata()
+        .context("unable to inspect Sysmon XML file")?;
+    ensure!(meta.is_file(), "Sysmon XML path must be a regular file");
+    ensure!(meta.len() <= MAX_XML_BYTES, "Sysmon XML exceeds 32 MiB");
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_XML_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_XML_BYTES,
+        "Sysmon XML exceeds 32 MiB"
+    );
+    String::from_utf8(bytes).context("Sysmon XML must be valid UTF-8")
+}
+
+pub fn list_processes(xml: &str) -> Result<Vec<SysmonProcess>> {
+    let events = parse_sysmon_events(xml)?;
+    let mut processes = Vec::new();
+    let mut seen = HashSet::new();
+    for event in events {
+        if event.id != 1 {
+            continue;
+        }
+        let Some(sha256) = extract_sha256(event.fields.get("Hashes").map(String::as_str)) else {
+            continue;
+        };
+        let Some(image) = event
+            .fields
+            .get("Image")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if image.len() > MAX_DETAIL || image.chars().any(char::is_control) {
+            continue;
+        }
+        if seen.insert(event.process_guid.clone()) {
+            processes.push(SysmonProcess {
+                guid: event.process_guid,
+                image: image.to_owned(),
+                sha256,
+                timestamp: event.timestamp,
+            });
+        }
+    }
+    ensure!(
+        !processes.is_empty(),
+        "no valid Sysmon Event ID 1 process starts found in XML"
+    );
+    Ok(processes)
+}
+
+pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str) -> Result<String> {
+    ensure!(
+        !case_id.is_empty()
+            && case_id.len() <= 64
+            && case_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        "invalid caseId (must be 1..64 ASCII alphanumeric, '_' or '-' characters)"
+    );
+    let root = normalize_guid(process_guid)?;
+    let events = parse_sysmon_events(xml)?;
+
+    let mut starts: HashMap<String, &ParsedSysmonEvent> = HashMap::new();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for event in &events {
+        if event.id == 1 {
+            if starts.contains_key(&event.process_guid) {
+                bail!(
+                    "duplicate process start GUID in Sysmon XML capture: {}",
+                    event.process_guid
+                );
+            }
+            starts.insert(event.process_guid.clone(), event);
+            if let Some(parent) = &event.parent_process_guid {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(event.process_guid.clone());
+            }
+        }
+    }
+
+    let root_start = starts
+        .get(&root)
+        .context("selected process GUID was not found in a Sysmon Event ID 1 process start")?;
+    let sha256 = extract_sha256(root_start.fields.get("Hashes").map(String::as_str))
+        .context("selected Sysmon Event ID 1 record does not contain a unique SHA256 hash")?;
+
+    let mut selected_guids = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root.clone());
+    while let Some(guid) = queue.pop_front() {
+        if !selected_guids.insert(guid.clone()) {
+            continue;
+        }
+        if let Some(kids) = children.get(&guid) {
+            for kid in kids {
+                queue.push_back(kid.clone());
+            }
+        }
+    }
+
+    let mut timeline = Vec::new();
+    for event in &events {
+        if !selected_guids.contains(&event.process_guid) {
+            continue;
+        }
+        let (kind, detail) = match map_event_kind_and_detail(event)? {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let mut entry = json!({
+            "timestamp": event.timestamp,
+            "kind": kind,
+            "detail": detail,
+            "processGuid": event.process_guid,
+        });
+        if event.id == 1
+            && let Some(parent) = &event.parent_process_guid
+            && let Some(map) = entry.as_object_mut()
+        {
+            map.insert("parentProcessGuid".to_owned(), json!(parent));
+        }
+        timeline.push(entry);
+    }
+
+    ensure!(
+        !timeline.is_empty(),
+        "no supported events matched the selected process tree"
+    );
+    ensure!(
+        timeline.len() <= MAX_EVENTS,
+        "selected process tree exceeds 2,000 events"
+    );
+
+    let capture = json!({
+        "schemaVersion": 1,
+        "caseId": case_id,
+        "sampleSha256": sha256,
+        "source": format!("sysmon-xml:{{{root}}}"),
+        "events": timeline,
+    });
+    let encoded = serde_json::to_string(&capture)?;
+    ensure!(
+        encoded.len() as u64 <= crate::MAX_BYTES,
+        "converted Sysmon capture exceeds 4 MiB"
+    );
+    Ok(encoded)
+}
+
+fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'static str, String)>> {
+    let raw = match event.id {
+        1 => (
+            "process-start",
+            event.fields.get("Image").cloned().unwrap_or_default(),
+        ),
+        3 => {
+            let ip = event
+                .fields
+                .get("DestinationIp")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            let host = event
+                .fields
+                .get("DestinationHostname")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            let mut dest = match (ip.is_empty(), host.is_empty()) {
+                (false, false) => format!("{ip} {host}"),
+                (false, true) => ip.to_owned(),
+                (true, false) => host.to_owned(),
+                (true, true) => String::new(),
+            };
+            if let Some(port) = event
+                .fields
+                .get("DestinationPort")
+                .and_then(|raw| raw.trim().parse::<u16>().ok())
+            {
+                if !dest.is_empty() {
+                    dest.push(' ');
+                }
+                dest.push_str(&format!("port={port}"));
+            }
+            ("network-connection", dest)
+        }
+        11 => (
+            "file-write",
+            event
+                .fields
+                .get("TargetFilename")
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        12..=14 => (
+            "registry-write",
+            event
+                .fields
+                .get("TargetObject")
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        22 => (
+            "dns-query",
+            event.fields.get("QueryName").cloned().unwrap_or_default(),
+        ),
+        _ => return Ok(None),
+    };
+    let trimmed = raw.1.trim().to_owned();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= MAX_DETAIL
+            && !trimmed.chars().any(char::is_control),
+        "invalid or missing detail for Sysmon event {}",
+        event.id
+    );
+    Ok(Some((raw.0, trimmed)))
+}
+
+fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
+    ensure!(!xml.trim().is_empty(), "Sysmon XML input is empty");
+    ensure!(
+        xml.contains("<Event"),
+        "no <Event> elements found in Sysmon XML"
+    );
+
+    let mut events = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = find_event_start(&xml[cursor..]) {
+        let abs_start = cursor + rel_start;
+        let rel_end = xml[abs_start..]
+            .find("</Event>")
+            .context("unterminated <Event> element in Sysmon XML")?;
+        let abs_end = abs_start + rel_end + "</Event>".len();
+        let block = &xml[abs_start..abs_end];
+        cursor = abs_end;
+
+        let Some(event) = parse_single_event(block)? else {
+            continue;
+        };
+        events.push(event);
+        ensure!(
+            events.len() <= MAX_RAW_EVENTS,
+            "Sysmon XML exceeds 20,000 events; export a narrower log"
+        );
+    }
+    ensure!(
+        !events.is_empty(),
+        "no supported Sysmon events (Event ID 1, 3, 11, 12-14, 22) found in XML"
+    );
+    Ok(events)
+}
+
+fn find_event_start(haystack: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find("<Event") {
+        let idx = offset + pos;
+        let after = haystack.as_bytes().get(idx + "<Event".len()).copied();
+        if matches!(after, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(idx);
+        }
+        offset = idx + "<Event".len();
+    }
+    None
+}
+
+fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
+    let Some(id_raw) = extract_tag_inner_text(block, "EventID") else {
+        return Ok(None);
+    };
+    let Ok(id) = id_raw.trim().parse::<u16>() else {
+        return Ok(None);
+    };
+    if !matches!(id, 1 | 3 | 11 | 12 | 13 | 14 | 22) {
+        return Ok(None);
+    }
+
+    let mut fields = BTreeMap::new();
+    let mut pos = 0usize;
+    while let Some(rel) = block[pos..].find("<Data") {
+        let tag_start = pos + rel;
+        let next_byte = block.as_bytes().get(tag_start + 5).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            pos = tag_start + 5;
+            continue;
+        }
+        let Some(open_end_rel) = block[tag_start..].find('>') else {
+            bail!("malformed <Data> start tag in Sysmon XML");
+        };
+        let open_end = tag_start + open_end_rel;
+        let open_tag = &block[tag_start..=open_end];
+        let name = extract_attr(open_tag, "Name").unwrap_or_default();
+        if open_tag.trim_end().ends_with("/>") {
+            if !name.is_empty() {
+                fields.insert(decode_xml_entities(&name), String::new());
+            }
+            pos = open_end + 1;
+            continue;
+        }
+        let Some(close_rel) = block[open_end + 1..].find("</Data>") else {
+            bail!("unterminated <Data> element in Sysmon XML");
+        };
+        let value_raw = &block[open_end + 1..open_end + 1 + close_rel];
+        if !name.is_empty() {
+            fields.insert(
+                decode_xml_entities(&name),
+                decode_xml_entities(value_raw.trim()),
+            );
+        }
+        pos = open_end + 1 + close_rel + "</Data>".len();
+    }
+
+    let Some(raw_guid) = fields.get("ProcessGuid").map(String::as_str) else {
+        return Ok(None);
+    };
+    let Ok(process_guid) = normalize_guid(raw_guid) else {
+        return Ok(None);
+    };
+    let parent_process_guid = fields
+        .get("ParentProcessGuid")
+        .and_then(|raw| normalize_guid(raw).ok());
+
+    let timestamp = extract_time_created(block)
+        .or_else(|| normalize_utc_time(fields.get("UtcTime").map(String::as_str)?))
+        .context("Sysmon event missing TimeCreated/@SystemTime or valid UtcTime")?;
+
+    Ok(Some(ParsedSysmonEvent {
+        id,
+        timestamp,
+        process_guid,
+        parent_process_guid,
+        fields,
+    }))
+}
+
+fn extract_tag_inner_text(block: &str, tag: &str) -> Option<String> {
+    let needle = format!("<{tag}");
+    let mut offset = 0usize;
+    while let Some(pos) = block[offset..].find(&needle) {
+        let idx = offset + pos;
+        let after = block.as_bytes().get(idx + needle.len()).copied();
+        if matches!(after, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let gt = idx + block[idx..].find('>')?;
+            let close = format!("</{tag}>");
+            let end = gt + 1 + block[gt + 1..].find(&close)?;
+            return Some(decode_xml_entities(&block[gt + 1..end]));
+        }
+        offset = idx + needle.len();
+    }
+    None
+}
+
+fn extract_time_created(block: &str) -> Option<String> {
+    let idx = block.find("<TimeCreated")?;
+    let gt = idx + block[idx..].find('>')?;
+    let raw = extract_attr(&block[idx..=gt], "SystemTime")?;
+    let trimmed = decode_xml_entities(raw.trim());
+    if time::OffsetDateTime::parse(&trimmed, &time::format_description::well_known::Rfc3339).is_ok()
+    {
+        return Some(trimmed);
+    }
+    None
+}
+
+fn normalize_utc_time(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    // Sysmon UtcTime commonly uses "YYYY-MM-DD HH:MM:SS.fff".
+    let (date, time_part) = trimmed.split_once(' ')?;
+    let candidate = format!("{date}T{time_part}Z");
+    if time::OffsetDateTime::parse(&candidate, &time::format_description::well_known::Rfc3339)
+        .is_ok()
+    {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(attr_name) {
+        let idx = search_from + rel;
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|i| tag.as_bytes().get(i).copied());
+        let valid_prev = matches!(prev, Some(b' ' | b'\t' | b'\r' | b'\n'));
+        let rest = &tag[idx + attr_name.len()..];
+        let trimmed = rest.trim_start();
+        if valid_prev && let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(quote) = after_eq
+                .bytes()
+                .next()
+                .filter(|q| *q == b'"' || *q == b'\'')
+            {
+                let inner = &after_eq[1..];
+                if let Some(end) = inner.find(quote as char) {
+                    return Some(inner[..end].to_owned());
+                }
+            }
+        }
+        search_from = idx + attr_name.len();
+    }
+    None
+}
+
+fn extract_sha256(hashes: Option<&str>) -> Option<String> {
+    let hashes = hashes?;
+    let mut found = Vec::new();
+    for part in hashes.split(',') {
+        let trimmed = part.trim();
+        if let Some((algo, digest)) = trimmed.split_once('=')
+            && algo.trim().eq_ignore_ascii_case("SHA256")
+        {
+            let lower = digest.trim().to_ascii_lowercase();
+            if lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+                found.push(lower);
+            }
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi) = input[i..].find(';')
+        {
+            let entity = &input[i + 1..i + semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += semi + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_XML: &str = r#"<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Sysmon"/>
+      <EventID>1</EventID>
+      <TimeCreated SystemTime="2026-11-29T10:00:00Z"/>
+    </System>
+    <EventData>
+      <Data Name="ProcessGuid">{11111111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Temp\loader &amp; drop.exe</Data>
+      <Data Name="Hashes">MD5=00000000000000000000000000000000,SHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</Data>
+      <Data Name="ParentProcessGuid">{00000000-0000-0000-0000-000000000000}</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <EventID>1</EventID>
+      <TimeCreated SystemTime="2026-11-29T10:00:01Z"/>
+    </System>
+    <EventData>
+      <Data Name="ProcessGuid">{22222222-2222-2222-2222-222222222222}</Data>
+      <Data Name="Image">C:\Windows\System32\cmd.exe</Data>
+      <Data Name="Hashes">SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</Data>
+      <Data Name="ParentProcessGuid">{11111111-1111-1111-1111-111111111111}</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <EventID>22</EventID>
+      <TimeCreated SystemTime="2026-11-29T10:00:02Z"/>
+    </System>
+    <EventData>
+      <Data Name="ProcessGuid">{22222222-2222-2222-2222-222222222222}</Data>
+      <Data Name="QueryName">beacon.example.invalid</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <EventID>11</EventID>
+      <TimeCreated SystemTime="2026-11-29T10:00:03Z"/>
+    </System>
+    <EventData>
+      <Data Name="ProcessGuid">{99999999-9999-9999-9999-999999999999}</Data>
+      <Data Name="TargetFilename">C:\Other\unrelated.txt</Data>
+    </EventData>
+  </Event>
+</Events>"#;
+
+    #[test]
+    fn lists_processes_and_decodes_xml_entities() {
+        let listed = list_processes(SAMPLE_XML).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].guid, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(listed[0].image, r"C:\Temp\loader & drop.exe");
+        assert_eq!(listed[0].sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn converts_descendant_tree_into_v1_capture_and_excludes_unrelated_pids() {
+        let json = convert_xml_to_capture_json(
+            SAMPLE_XML,
+            "{11111111-1111-1111-1111-111111111111}",
+            "sysmon-xml-test",
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["schemaVersion"], 1);
+        assert_eq!(val["caseId"], "sysmon-xml-test");
+        assert_eq!(val["sampleSha256"], "a".repeat(64));
+        assert_eq!(
+            val["source"],
+            "sysmon-xml:{11111111-1111-1111-1111-111111111111}"
+        );
+        let events = val["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["detail"], "beacon.example.invalid");
+    }
+
+    #[test]
+    fn rejects_malformed_or_missing_guid() {
+        assert!(list_processes("<Events></Events>").is_err());
+        assert!(list_processes("<Event><EventData><Data Name=\"x\">unclosed").is_err());
+        assert!(
+            convert_xml_to_capture_json(
+                SAMPLE_XML,
+                "33333333-3333-3333-3333-333333333333",
+                "bad-guid"
+            )
+            .is_err()
+        );
+    }
+}

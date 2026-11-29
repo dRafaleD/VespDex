@@ -512,3 +512,144 @@ fn exports_csv_summary_markdown_with_kind_and_process_filters() {
     assert!(diff_json["processDeltas"].is_array());
     assert!(!diff_json["processDeltas"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn supports_stdin_tree_dot_window_search_and_sysmon_xml() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg("-")
+        .args(["--format", "tree"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("../examples/capture.json"))
+        .unwrap();
+    let tree_out = child.wait_with_output().unwrap();
+    assert!(
+        tree_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+    let tree_text = String::from_utf8_lossy(&tree_out.stdout);
+    assert!(tree_text.contains("VespDex Process Tree"));
+    assert!(tree_text.contains("└── ") || tree_text.contains("├── "));
+
+    let dot_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .args(["--demo", "--format", "dot"])
+        .output()
+        .unwrap();
+    assert!(dot_run.status.success());
+    let dot_text = String::from_utf8_lossy(&dot_run.stdout);
+    assert!(dot_text.contains("digraph vespdex {"));
+    assert!(dot_text.contains("->"));
+
+    // Reject new filters on --format json too.
+    let bad_since = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .args(["--demo", "--since", "2026-01-01T00:00:00Z"])
+        .output()
+        .unwrap();
+    assert!(!bad_since.status.success());
+
+    let bad_search = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .args(["--demo", "--search", "example.org"])
+        .output()
+        .unwrap();
+    assert!(!bad_search.status.success());
+
+    // Valid --search and --since/--until window filtering in summary mode.
+    let workspace = tempfile::tempdir().unwrap();
+    let capture_path = workspace.path().join("capture.json");
+    fs::write(&capture_path, include_bytes!("../examples/capture.json")).unwrap();
+    let search_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .args(["--format", "summary", "--search", "example.org"])
+        .output()
+        .unwrap();
+    assert!(search_run.status.success());
+    let search_out = String::from_utf8_lossy(&search_run.stdout);
+    assert!(search_out.contains("events=1/4"));
+    assert!(search_out.contains("example.org"));
+
+    let window_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .args([
+            "--format",
+            "summary",
+            "--since",
+            "2026-11-21T10:00:00.5Z",
+            "--until",
+            "2026-11-21T10:00:01Z",
+        ])
+        .output()
+        .unwrap();
+    assert!(window_run.status.success());
+    let window_out = String::from_utf8_lossy(&window_run.stdout);
+    assert!(window_out.contains("events=2/4"));
+
+    // Sysmon XML list-processes + tree conversion.
+    let xml_path = workspace.path().join("sysmon.xml");
+    fs::write(
+        &xml_path,
+        r#"<Events>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-29T10:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{11111111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Sample\dropper.exe</Data>
+      <Data Name="Hashes">SHA256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>22</EventID><TimeCreated SystemTime="2026-11-29T10:00:01Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{11111111-1111-1111-1111-111111111111}</Data>
+      <Data Name="QueryName">c2.sysmon.invalid</Data>
+    </EventData>
+  </Event>
+</Events>"#,
+    )
+    .unwrap();
+
+    let list_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&xml_path)
+        .arg("--list-processes")
+        .output()
+        .unwrap();
+    assert!(
+        list_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_run.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&list_run.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["guid"], "11111111-1111-1111-1111-111111111111");
+
+    let convert_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&xml_path)
+        .args([
+            "--process-guid",
+            "{11111111-1111-1111-1111-111111111111}",
+            "--case-id",
+            "xml-cli",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        convert_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&convert_run.stderr)
+    );
+    let report: Value = serde_json::from_slice(&convert_run.stdout).unwrap();
+    assert_eq!(report["kind"], "asphdex-behavior-report");
+    assert_eq!(report["caseId"], "xml-cli");
+    assert_eq!(report["sampleSha256"], "c".repeat(64));
+    assert_eq!(report["counts"]["dns-query"], 1);
+}

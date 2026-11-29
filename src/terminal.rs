@@ -21,7 +21,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     EventKind, Report, analyze,
     comparison::{self, Identity, ProcessChange},
-    csv_export, encoded_report, normalize_guid, read_recording, save_report, save_report_bytes,
+    csv_export, encoded_report, normalize_guid, parse_rfc3339_arg, read_recording, render_dot,
+    render_tree, save_report, save_report_bytes,
 };
 
 mod boot;
@@ -134,6 +135,18 @@ impl Workspace {
                             "    process <GUID>  Inspect one process and its events",
                         ),
                         self.text(
+                            "    tree             Süreç ağacını hiyerarşik olarak göster",
+                            "    tree            Display the process hierarchy tree",
+                        ),
+                        self.text(
+                            "    dot [dosya]      Süreç ağacını Graphviz DOT olarak göster/kaydet",
+                            "    dot [file]      Show or save the process graph in Graphviz DOT",
+                        ),
+                        self.text(
+                            "    window <ilk> [son] RFC3339 zaman aralığındaki olayları süz",
+                            "    window <since> [until] Filter events in an RFC3339 window",
+                        ),
+                        self.text(
                             "    compare <dosya>  İkinci kayıtla sayım ve süreç farklarını gör",
                             "    compare <file>  Compare counts and process diffs against a file",
                         ),
@@ -243,6 +256,17 @@ impl Workspace {
                 self.body = Some(self.processes()?);
             }
             "process" => self.body = Some(self.process_detail(arg)?),
+            "tree" => {
+                ensure!(arg.is_empty(), "tree");
+                self.body = Some(self.tree_view()?);
+            }
+            "dot" => {
+                self.body = Some(self.dot_view(arg)?);
+                if !arg.is_empty() {
+                    self.status = Some(self.text("DOT kaydedildi", "DOT saved").into());
+                }
+            }
+            "window" => self.body = Some(self.window_view(arg)?),
             "compare" => self.body = Some(self.compare_with(arg)?),
             "validate" => {
                 ensure!(arg.is_empty(), "validate");
@@ -484,6 +508,76 @@ impl Workspace {
                 ));
             }
         }
+        Ok(lines)
+    }
+
+    fn tree_view(&self) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let all: Vec<&crate::Event> = report.events.iter().collect();
+        let rendered = render_tree(report, &all, false);
+        Ok(rendered.lines().map(|line| format!("    {line}")).collect())
+    }
+
+    fn dot_view(&self, arg: &str) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let all: Vec<&crate::Event> = report.events.iter().collect();
+        let dot = render_dot(report, &all, false);
+        if !arg.trim().is_empty() {
+            let path = path_argument(arg)?;
+            save_report_bytes(dot.as_bytes(), &path)?;
+        }
+        Ok(dot.lines().map(|line| format!("    {line}")).collect())
+    }
+
+    fn window_view(&self, raw: &str) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let mut parts = raw.split_whitespace();
+        let since_raw = parts
+            .next()
+            .context("window <since_rfc3339> [until_rfc3339]")?;
+        let until_raw = parts.next();
+        ensure!(
+            parts.next().is_none(),
+            "window <since_rfc3339> [until_rfc3339]"
+        );
+        let since = parse_rfc3339_arg("since", since_raw)?;
+        let until = until_raw
+            .map(|value| parse_rfc3339_arg("until", value))
+            .transpose()?;
+        if let Some(until_ts) = until {
+            ensure!(since <= until_ts, "since must be <= until");
+        }
+        let mut lines = vec![
+            format!(
+                "  ◆ {}",
+                self.text("Zaman aralığı filtresi", "Time window filter")
+            ),
+            String::new(),
+        ];
+        let mut count = 0usize;
+        for event in &report.events {
+            let Ok(ts) = time::OffsetDateTime::parse(
+                &event.timestamp,
+                &time::format_description::well_known::Rfc3339,
+            ) else {
+                continue;
+            };
+            if ts < since || until.is_some_and(|until_ts| ts > until_ts) {
+                continue;
+            }
+            count += 1;
+            lines.push(format!(
+                "    {}  {:<18}  {}",
+                event.timestamp,
+                event.kind.key(),
+                event.detail
+            ));
+        }
+        lines[1] = format!(
+            "    {count} / {} {}",
+            report.events.len(),
+            self.text("eşleşen olay", "matching events")
+        );
         Ok(lines)
     }
 

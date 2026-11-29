@@ -14,6 +14,7 @@ mod comparison;
 mod csv_export;
 #[cfg(windows)]
 mod gui;
+mod sysmon_xml;
 mod terminal;
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -27,6 +28,8 @@ enum CliFormat {
     Csv,
     Summary,
     Md,
+    Tree,
+    Dot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -54,24 +57,42 @@ impl EventKindArg {
 #[derive(Parser)]
 #[command(version, about = "Analyze recorded runtime telemetry offline")]
 struct Args {
-    /// Version 1 telemetry capture or behavior report JSON
+    /// Version 1 telemetry capture JSON, behavior report JSON, Sysmon XML, or '-' for stdin
     #[arg(required_unless_present_any = ["gui", "demo"], conflicts_with = "demo")]
     capture: Option<PathBuf>,
     /// Open or analyze the built-in synthetic example
     #[arg(long)]
     demo: bool,
     /// Compare the recording to a second JSON capture or report
-    #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo"])]
+    #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo", "list_processes"])]
     compare: Option<PathBuf>,
     /// Output format (json preserves the complete asphdex-behavior-report v1 schema)
-    #[arg(short, long, value_enum, default_value_t = CliFormat::Json, conflicts_with_all = ["gui", "validate"])]
+    #[arg(short, long, value_enum, default_value_t = CliFormat::Json, conflicts_with_all = ["gui", "validate", "list_processes"])]
     format: CliFormat,
-    /// Filter events by kind when exporting csv, summary, or md
-    #[arg(long = "kind", value_enum, conflicts_with_all = ["gui", "validate", "compare"])]
+    /// Filter events by kind when exporting non-JSON formats
+    #[arg(long = "kind", value_enum, conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
     kind: Option<EventKindArg>,
-    /// Filter events by process GUID when exporting csv, summary, or md
-    #[arg(long = "process", value_name = "GUID", conflicts_with_all = ["gui", "validate", "compare"])]
+    /// Filter events by process GUID when exporting non-JSON formats
+    #[arg(long = "process", value_name = "GUID", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
     process: Option<String>,
+    /// Keep events at or after this RFC3339 timestamp in non-JSON exports
+    #[arg(long, value_name = "RFC3339", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
+    since: Option<String>,
+    /// Keep events at or before this RFC3339 timestamp in non-JSON exports
+    #[arg(long, value_name = "RFC3339", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
+    until: Option<String>,
+    /// Case-insensitive substring filter across event details, kinds, and process GUIDs in non-JSON exports
+    #[arg(long, value_name = "QUERY", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
+    search: Option<String>,
+    /// List Sysmon Event ID 1 root process candidates from a Sysmon .xml file
+    #[arg(long, conflicts_with_all = ["gui", "demo", "validate", "compare", "process_guid"])]
+    list_processes: bool,
+    /// Root Sysmon ProcessGuid to extract from a Sysmon .xml file
+    #[arg(long, value_name = "GUID", conflicts_with_all = ["gui", "demo", "list_processes"])]
+    process_guid: Option<String>,
+    /// Case identifier used when converting a Sysmon .xml capture
+    #[arg(long, value_name = "ID", default_value = "sysmon-case", conflicts_with_all = ["gui", "demo"])]
+    case_id: String,
     /// Save the output to a new file instead of writing to stdout
     #[arg(short, long, conflicts_with = "gui")]
     output: Option<PathBuf>,
@@ -585,6 +606,242 @@ fn write_output(bytes: &[u8], destination: Option<&PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn read_bounded_stdin() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("unable to read capture from stdin")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "stdin capture exceeds 4 MiB"
+    );
+    ensure!(!bytes.is_empty(), "stdin capture is empty");
+    Ok(bytes)
+}
+
+fn read_recording_bytes(bytes: &[u8]) -> Result<Capture> {
+    let mut temp = tempfile::NamedTempFile::new().context("unable to stage capture bytes")?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    read_recording(temp.path())
+}
+
+fn is_xml_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+}
+
+fn parse_rfc3339_arg(flag: &str, raw: &str) -> Result<OffsetDateTime> {
+    OffsetDateTime::parse(raw.trim(), &Rfc3339)
+        .with_context(|| format!("invalid RFC3339 timestamp for {flag}: {raw}"))
+}
+
+fn included_processes(report: &Report, events: &[&Event], filtered: bool) -> HashSet<String> {
+    if !filtered {
+        return report.processes.keys().cloned().collect();
+    }
+    let mut included = HashSet::new();
+    for event in events {
+        if let Some(mut cursor) = event.process_guid.clone() {
+            while included.insert(cursor.clone()) {
+                let Some(parent) = report
+                    .processes
+                    .get(&cursor)
+                    .and_then(|summary| summary.parent_process_guid.clone())
+                else {
+                    break;
+                };
+                cursor = parent;
+            }
+        }
+    }
+    included
+}
+
+pub(crate) fn render_tree(report: &Report, events: &[&Event], filtered: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "VespDex Process Tree · case={} sha256={} events={}{}",
+        report.case_id,
+        report.sample_sha256,
+        events.len(),
+        if filtered {
+            format!("/{}", report.events.len())
+        } else {
+            String::new()
+        }
+    );
+
+    let included = included_processes(report, events, filtered);
+    if included.is_empty() {
+        let _ = writeln!(out, "(no attributed processes in selection)");
+        return out;
+    }
+
+    let mut filtered_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for event in events {
+        if let Some(guid) = event.process_guid.as_deref() {
+            *filtered_counts.entry(guid).or_insert(0) += 1;
+        }
+    }
+
+    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    for guid in report.processes.keys() {
+        if !included.contains(guid) {
+            continue;
+        }
+        let parent = report
+            .processes
+            .get(guid)
+            .and_then(|summary| summary.parent_process_guid.as_ref())
+            .filter(|parent| included.contains(*parent));
+        if let Some(parent_guid) = parent {
+            children
+                .entry(parent_guid.clone())
+                .or_default()
+                .push(guid.clone());
+        } else {
+            roots.push(guid.clone());
+        }
+    }
+
+    struct TreeContext<'a> {
+        report: &'a Report,
+        children: &'a BTreeMap<String, Vec<String>>,
+        filtered_counts: &'a BTreeMap<&'a str, usize>,
+        filtered: bool,
+    }
+
+    fn write_branch(
+        ctx: &TreeContext<'_>,
+        out: &mut String,
+        guid: &str,
+        prefix: &str,
+        is_last: bool,
+        is_root: bool,
+        visited: &mut HashSet<String>,
+    ) {
+        use std::fmt::Write as _;
+
+        if !visited.insert(guid.to_owned()) {
+            return;
+        }
+        let summary = ctx.report.processes.get(guid);
+        let image = summary
+            .and_then(|s| s.image.as_deref())
+            .unwrap_or("(no recorded process-start)");
+        let total_events: usize = summary.map(|s| s.counts.values().sum()).unwrap_or(0);
+        let count_label = if ctx.filtered {
+            let matched = ctx.filtered_counts.get(guid).copied().unwrap_or(0);
+            format!("{matched}/{total_events} events")
+        } else {
+            format!("{total_events} events")
+        };
+        let connector = if is_root {
+            ""
+        } else if is_last {
+            "└── "
+        } else {
+            "├── "
+        };
+        let _ = writeln!(out, "{prefix}{connector}{guid} [{image}] ({count_label})");
+        if let Some(kids) = ctx.children.get(guid) {
+            let next_prefix = if is_root {
+                prefix.to_owned()
+            } else if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            for (idx, kid) in kids.iter().enumerate() {
+                write_branch(
+                    ctx,
+                    out,
+                    kid,
+                    &next_prefix,
+                    idx + 1 == kids.len(),
+                    false,
+                    visited,
+                );
+            }
+        }
+    }
+
+    let ctx = TreeContext {
+        report,
+        children: &children,
+        filtered_counts: &filtered_counts,
+        filtered,
+    };
+    let mut visited = HashSet::new();
+    for (idx, root) in roots.iter().enumerate() {
+        write_branch(
+            &ctx,
+            &mut out,
+            root,
+            "",
+            idx + 1 == roots.len(),
+            true,
+            &mut visited,
+        );
+    }
+    if report.unattributed_event_count > 0 && !filtered {
+        let _ = writeln!(
+            out,
+            "(unattributed events: {})",
+            report.unattributed_event_count
+        );
+    }
+    out
+}
+
+fn escape_dot_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "")
+}
+
+pub(crate) fn render_dot(report: &Report, events: &[&Event], filtered: bool) -> String {
+    use std::fmt::Write as _;
+
+    let included = included_processes(report, events, filtered);
+    let mut out = String::from(
+        "digraph vespdex {\n  rankdir=LR;\n  node [shape=box, fontname=\"monospace\"];\n",
+    );
+    for (guid, summary) in &report.processes {
+        if !included.contains(guid) {
+            continue;
+        }
+        let image = summary
+            .image
+            .as_deref()
+            .unwrap_or("(no recorded process-start)");
+        let total: usize = summary.counts.values().sum();
+        let label = format!("{image}\\n{guid}\\n({total} events)");
+        let _ = writeln!(
+            out,
+            "  \"{guid}\" [label=\"{}\"];",
+            escape_dot_label(&label)
+        );
+        if let Some(parent) = &summary.parent_process_guid
+            && included.contains(parent)
+        {
+            let _ = writeln!(out, "  \"{parent}\" -> \"{guid}\";");
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
 fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && io::stdin().is_terminal() && io::stdout().is_terminal() {
         return terminal::run();
@@ -596,10 +853,33 @@ fn main() -> Result<()> {
         #[cfg(not(windows))]
         anyhow::bail!("the desktop workspace is available on Windows");
     }
-    if args.kind.is_some() || args.process.is_some() {
+    if args.list_processes {
+        let recording = args
+            .capture
+            .context("a Sysmon .xml file is required with --list-processes")?;
+        ensure!(
+            recording != Path::new("-"),
+            "--list-processes requires a regular Sysmon .xml file path, not '-'"
+        );
+        ensure!(
+            is_xml_path(&recording),
+            "--list-processes supports Sysmon .xml files"
+        );
+        let xml = sysmon_xml::read_xml_file(&recording)?;
+        let processes = sysmon_xml::list_processes(&xml)?;
+        let encoded = encoded_report(&processes)?;
+        return write_output(&encoded, args.output.as_ref());
+    }
+
+    let has_view_filter = args.kind.is_some()
+        || args.process.is_some()
+        || args.since.is_some()
+        || args.until.is_some()
+        || args.search.is_some();
+    if has_view_filter {
         ensure!(
             args.format != CliFormat::Json,
-            "--kind and --process require --format csv, summary, or md so raw v1 JSON reports remain unfiltered"
+            "--kind, --process, --since, --until, and --search require a non-json format so raw v1 JSON reports remain unfiltered"
         );
     }
     if args.compare.is_some() {
@@ -610,12 +890,54 @@ fn main() -> Result<()> {
     }
     let process_filter = args.process.as_deref().map(normalize_guid).transpose()?;
     let kind_filter = args.kind.map(EventKindArg::into_kind);
+    let since_filter = args
+        .since
+        .as_deref()
+        .map(|raw| parse_rfc3339_arg("--since", raw))
+        .transpose()?;
+    let until_filter = args
+        .until
+        .as_deref()
+        .map(|raw| parse_rfc3339_arg("--until", raw))
+        .transpose()?;
+    if let (Some(since), Some(until)) = (since_filter, until_filter) {
+        ensure!(
+            since <= until,
+            "--since timestamp must be <= --until timestamp"
+        );
+    }
+    let search_filter = args
+        .search
+        .as_deref()
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
 
     let report = if args.demo {
         demo_report()?
     } else {
         let recording = args.capture.context("a telemetry recording is required")?;
-        analyze(read_recording(&recording).context("unable to read recording")?)?
+        if recording == Path::new("-") {
+            ensure!(
+                args.process_guid.is_none(),
+                "--process-guid requires a Sysmon .xml file path, not '-'"
+            );
+            let bytes = read_bounded_stdin()?;
+            analyze(read_recording_bytes(&bytes).context("unable to read recording from stdin")?)?
+        } else if is_xml_path(&recording) {
+            let guid = args
+                .process_guid
+                .as_deref()
+                .context("--process-guid <GUID> is required when analyzing a Sysmon .xml capture (use --list-processes first to list candidates)")?;
+            let xml = sysmon_xml::read_xml_file(&recording)?;
+            let capture_json = sysmon_xml::convert_xml_to_capture_json(&xml, guid, &args.case_id)?;
+            analyze(read_recording_bytes(capture_json.as_bytes())?)?
+        } else {
+            ensure!(
+                args.process_guid.is_none(),
+                "--process-guid requires a Sysmon .xml file"
+            );
+            analyze(read_recording(&recording).context("unable to read recording")?)?
+        }
     };
     if args.validate {
         let bytes = encoded_report(&report)?;
@@ -634,7 +956,11 @@ fn main() -> Result<()> {
         let bytes = encoded_report(&comparison::Summary::new(&report, &other))?;
         return write_output(&bytes, args.output.as_ref());
     }
-    let filtered = kind_filter.is_some() || process_filter.is_some();
+    let filtered = kind_filter.is_some()
+        || process_filter.is_some()
+        || since_filter.is_some()
+        || until_filter.is_some()
+        || search_filter.is_some();
     let matching_events: Vec<&Event> = report
         .events
         .iter()
@@ -643,6 +969,35 @@ fn main() -> Result<()> {
             process_filter
                 .as_ref()
                 .is_none_or(|guid| event.process_guid.as_ref() == Some(guid))
+        })
+        .filter(|event| {
+            if since_filter.is_none() && until_filter.is_none() {
+                return true;
+            }
+            let Ok(ts) = OffsetDateTime::parse(&event.timestamp, &Rfc3339) else {
+                return false;
+            };
+            since_filter.is_none_or(|since| ts >= since)
+                && until_filter.is_none_or(|until| ts <= until)
+        })
+        .filter(|event| {
+            let Some(needle) = search_filter.as_deref() else {
+                return true;
+            };
+            let guid = event.process_guid.as_deref().unwrap_or_default();
+            let parent = event.parent_process_guid.as_deref().unwrap_or_default();
+            let image = report
+                .processes
+                .get(guid)
+                .and_then(|summary| summary.image.as_deref())
+                .unwrap_or_default();
+            format!(
+                "{} {} {guid} {parent} {image}",
+                event.kind.key(),
+                event.detail
+            )
+            .to_ascii_lowercase()
+            .contains(needle)
         })
         .collect();
     match args.format {
@@ -664,6 +1019,14 @@ fn main() -> Result<()> {
         CliFormat::Md => {
             let md = render_summary(&report, &matching_events, filtered, true);
             write_output(md.as_bytes(), args.output.as_ref())?;
+        }
+        CliFormat::Tree => {
+            let tree = render_tree(&report, &matching_events, filtered);
+            write_output(tree.as_bytes(), args.output.as_ref())?;
+        }
+        CliFormat::Dot => {
+            let dot = render_dot(&report, &matching_events, filtered);
+            write_output(dot.as_bytes(), args.output.as_ref())?;
         }
     }
     Ok(())
