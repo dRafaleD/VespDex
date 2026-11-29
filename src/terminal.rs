@@ -18,7 +18,11 @@ use crossterm::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{EventKind, Report, analyze, normalize_guid, read_recording, save_report};
+use crate::{
+    EventKind, Report, analyze,
+    comparison::{self, Identity, ProcessChange},
+    csv_export, encoded_report, normalize_guid, read_recording, save_report, save_report_bytes,
+};
 
 mod boot;
 mod portrait;
@@ -118,8 +122,28 @@ impl Workspace {
                         ),
                         "      process-start · file-write · registry-write · network-connection · dns-query",
                         self.text(
+                            "    search <metin>   Olay detaylarında veya GUID'lerde ara",
+                            "    search <query>  Search event details or GUIDs",
+                        ),
+                        self.text(
                             "    processes        Süreçleri ve üst süreçlerini listele",
                             "    processes        List processes and their parents",
+                        ),
+                        self.text(
+                            "    process <GUID>   Tek bir sürecin özetini ve olaylarını göster",
+                            "    process <GUID>  Inspect one process and its events",
+                        ),
+                        self.text(
+                            "    compare <dosya>  İkinci kayıtla sayım ve süreç farklarını gör",
+                            "    compare <file>  Compare counts and process diffs against a file",
+                        ),
+                        self.text(
+                            "    validate         Seçili kaydın v1 şemasını doğrula",
+                            "    validate        Validate the selected recording against v1",
+                        ),
+                        self.text(
+                            "    csv <dosya>      Olayları yeni bir CSV dosyasına yaz",
+                            "    csv <file>      Write events to a new CSV file",
                         ),
                         self.text(
                             "    export <dosya>   Raporu yeni bir JSON dosyasına yaz",
@@ -213,9 +237,23 @@ impl Workspace {
                 self.report = Some(report);
             }
             "timeline" => self.body = Some(self.timeline(arg)?),
+            "search" => self.body = Some(self.search(arg)?),
             "processes" => {
                 ensure!(arg.is_empty(), "processes");
                 self.body = Some(self.processes()?);
+            }
+            "process" => self.body = Some(self.process_detail(arg)?),
+            "compare" => self.body = Some(self.compare_with(arg)?),
+            "validate" => {
+                ensure!(arg.is_empty(), "validate");
+                self.body = Some(self.validate_selected()?);
+            }
+            "csv" => {
+                let path = path_argument(arg)?;
+                let report = self.report.as_ref().context("open <file> → analyze")?;
+                let csv = csv_export::encode(report, report.events.iter());
+                save_report_bytes(csv.as_bytes(), &path)?;
+                self.status = Some(self.text("CSV kaydedildi", "CSV saved").into());
             }
             "export" => {
                 let path = path_argument(arg)?;
@@ -310,6 +348,163 @@ impl Workspace {
             );
         }
         Ok(lines)
+    }
+
+    fn search(&self, raw: &str) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let needle = raw.trim().to_ascii_lowercase();
+        ensure!(!needle.is_empty(), "search <query>");
+        let mut lines = vec![
+            format!("  ◆ {}: {}", self.text("Arama", "Search"), raw.trim()),
+            String::new(),
+        ];
+        let mut matches = 0usize;
+        for event in &report.events {
+            let guid = event.process_guid.as_deref().unwrap_or_default();
+            let image = report
+                .processes
+                .get(guid)
+                .and_then(|p| p.image.as_deref())
+                .unwrap_or_default();
+            let hay = format!("{} {} {guid} {image}", event.kind.key(), event.detail)
+                .to_ascii_lowercase();
+            if !hay.contains(&needle) {
+                continue;
+            }
+            matches += 1;
+            lines.push(format!("    {}  {}", event.timestamp, event.kind.key()));
+            if !guid.is_empty() {
+                lines.push(format!("      GUID {guid}"));
+            }
+            lines.push(format!("      {}", event.detail));
+        }
+        lines[1] = format!(
+            "    {matches} / {} {}",
+            report.events.len(),
+            self.text("eşleşen olay", "matching events")
+        );
+        Ok(lines)
+    }
+
+    fn process_detail(&self, raw: &str) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let guid = normalize_guid(raw.trim())?;
+        let summary = report
+            .processes
+            .get(&guid)
+            .with_context(|| format!("unknown process GUID: {guid}"))?;
+        let mut lines = vec![
+            format!("  ◆ {}: {guid}", self.text("Süreç", "Process")),
+            String::new(),
+            format!(
+                "    {}: {}",
+                self.text("Görüntü", "Image"),
+                summary
+                    .image
+                    .as_deref()
+                    .unwrap_or_else(|| self.text("(başlangıç yok)", "(no recorded start)"))
+            ),
+        ];
+        if let Some(parent) = &summary.parent_process_guid {
+            lines.push(format!(
+                "    {}: {parent}",
+                self.text("Üst süreç", "Parent")
+            ));
+        }
+        for (kind, count) in &summary.counts {
+            lines.push(format!("    {kind:<20} {count}"));
+        }
+        lines.push(String::new());
+        for event in &report.events {
+            if event.process_guid.as_deref() == Some(guid.as_str()) {
+                lines.push(format!(
+                    "    {}  {:<18}  {}",
+                    event.timestamp,
+                    event.kind.key(),
+                    event.detail
+                ));
+            }
+        }
+        Ok(lines)
+    }
+
+    fn compare_with(&self, raw: &str) -> Result<Vec<String>> {
+        let base = self.report.as_ref().context("open <file> → analyze")?;
+        let other_path = path_argument(raw)?;
+        let other = analyze(read_recording(&other_path)?)?;
+        let mut lines = vec![
+            self.text("  ◆ Kayıt karşılaştırması", "  ◆ Recording comparison")
+                .into(),
+            String::new(),
+            format!(
+                "    {}: {}",
+                self.text("Dosya kimliği", "Sample identity"),
+                match comparison::identity(base, &other) {
+                    Identity::Same => self.text("aynı", "same"),
+                    Identity::Different => self.text("farklı", "different"),
+                    Identity::Unknown => self.text("belirsiz", "unknown"),
+                }
+            ),
+            format!(
+                "    {}: {} -> {} ({:+})",
+                self.text("Toplam olay", "Total events"),
+                base.events.len(),
+                other.events.len(),
+                other.events.len() as isize - base.events.len() as isize
+            ),
+        ];
+        for kind in EventKind::ALL {
+            let key = kind.key();
+            let left = base.coverage.observed_kind_counts[key];
+            let right = other.coverage.observed_kind_counts[key];
+            lines.push(format!(
+                "    {key:<20} {left} -> {right} ({:+})",
+                right as isize - left as isize
+            ));
+        }
+        let deltas = comparison::compute_process_deltas(base, &other);
+        if !deltas.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                self.text("    Süreç farkları:", "    Process differences:")
+                    .into(),
+            );
+            for item in deltas {
+                let tag = match item.status {
+                    ProcessChange::Added => "+",
+                    ProcessChange::Removed => "-",
+                    ProcessChange::Changed => "~",
+                };
+                let image = item.other_image.or(item.base_image).unwrap_or(item.guid);
+                lines.push(format!(
+                    "      [{tag}] {image} ({}) {} -> {}",
+                    &item.guid[..8],
+                    item.base_events,
+                    item.other_events
+                ));
+            }
+        }
+        Ok(lines)
+    }
+
+    fn validate_selected(&self) -> Result<Vec<String>> {
+        let path = self.capture.as_ref().context("open <file>")?;
+        let report = analyze(read_recording(path)?)?;
+        let encoded = encoded_report(&report)?;
+        Ok(vec![
+            self.text("  ◆ Doğrulama başarılı", "  ◆ Validation passed")
+                .into(),
+            String::new(),
+            format!(
+                "    {}: {} v{} | events={} processes={} bytes={}",
+                self.text("Şema", "Schema"),
+                report.kind,
+                report.schema_version,
+                report.events.len(),
+                report.processes.len(),
+                encoded.len()
+            ),
+        ])
     }
 }
 
@@ -631,4 +826,75 @@ pub(crate) fn run() -> Result<()> {
         render(&mut out, &mut workspace, None)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_cmd(ws: &mut Workspace, cmd: &str) -> Result<()> {
+        ws.input = cmd.chars().collect();
+        ws.cursor = ws.input.len();
+        ws.submit().map(|_| ())
+    }
+
+    #[test]
+    fn workspace_commands_support_search_process_compare_csv_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_path = dir.path().join("capture.json");
+        let other_path = dir.path().join("other.json");
+        let csv_path = dir.path().join("events.csv");
+        fs::write(&cap_path, include_bytes!("../examples/capture.json")).unwrap();
+        fs::write(
+            &other_path,
+            include_bytes!("../examples/review-followup.json"),
+        )
+        .unwrap();
+
+        let mut ws = Workspace {
+            english: true,
+            ..Workspace::default()
+        };
+        run_cmd(&mut ws, &format!("open \"{}\"", cap_path.display())).unwrap();
+        run_cmd(&mut ws, "validate").unwrap();
+        assert!(
+            ws.body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("events=4"))
+        );
+
+        run_cmd(&mut ws, "analyze").unwrap();
+        run_cmd(&mut ws, "search example.org").unwrap();
+        assert!(
+            ws.body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("1 / 4 matching events"))
+        );
+
+        run_cmd(&mut ws, "process 22222222-2222-2222-2222-222222222222").unwrap();
+        assert!(
+            ws.body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("demo-worker.exe"))
+        );
+
+        run_cmd(&mut ws, &format!("compare \"{}\"", other_path.display())).unwrap();
+        assert!(
+            ws.body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("Total events: 4 -> 6"))
+        );
+
+        run_cmd(&mut ws, &format!("csv \"{}\"", csv_path.display())).unwrap();
+        let csv = fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(csv.lines().count(), 5);
+    }
 }

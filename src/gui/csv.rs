@@ -1,6 +1,6 @@
-use crate::{Event, Report, save_report_bytes};
+use crate::{Event, Report, csv_export::encode, save_report_bytes};
 
-use super::{Language, process_image};
+use super::Language;
 
 pub(super) fn export<'a>(
     report: &Report,
@@ -31,54 +31,11 @@ pub(super) fn export<'a>(
     })
 }
 
-fn encode<'a>(report: &Report, events: impl Iterator<Item = &'a Event>) -> String {
-    let mut csv =
-        String::from("timestamp,kind,process_guid,parent_process_guid,process_image,detail\r\n");
-    for event in events {
-        let guid = event.process_guid.as_deref().unwrap_or_default();
-        let image = process_image(report, guid).unwrap_or_default();
-        let fields = [
-            &event.timestamp,
-            event.kind.key(),
-            guid,
-            event.parent_process_guid.as_deref().unwrap_or_default(),
-            image,
-            &event.detail,
-        ];
-        for (column, field) in fields.iter().enumerate() {
-            if column != 0 {
-                csv.push(',');
-            }
-            push_field(&mut csv, field);
-        }
-        csv.push_str("\r\n");
-    }
-    csv
-}
-
-fn push_field(csv: &mut String, field: &str) {
-    csv.push('"');
-    // These prefixes can be interpreted as formulas when a CSV opens in a spreadsheet.
-    if field
-        .trim_start()
-        .starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
-        || field.starts_with(['\t', '\r', '\n'])
-    {
-        csv.push('\'');
-    }
-    for character in field.chars() {
-        if character == '"' {
-            csv.push('"');
-        }
-        csv.push(character);
-    }
-    csv.push('"');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::EventKind;
+    use crate::csv_export::push_field;
     use crate::demo_report;
     use crate::gui::{ElapsedRange, Timeline, visible_timeline_events};
 

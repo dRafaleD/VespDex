@@ -440,3 +440,75 @@ fn processes_kinedex_style_multiprocess_and_unattributed_telemetry() {
     assert!(reopened.status.success());
     assert_eq!(reopened.stdout, first.stdout);
 }
+
+#[test]
+fn exports_csv_summary_markdown_with_kind_and_process_filters() {
+    let workspace = tempfile::tempdir().unwrap();
+    let capture_path = workspace.path().join("capture.json");
+    let csv_path = workspace.path().join("filtered.csv");
+    fs::write(&capture_path, include_bytes!("../examples/capture.json")).unwrap();
+
+    // Reject filters on raw v1 JSON so filtered subsets are not confused with complete reports.
+    let bad = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .args(["--kind", "dns-query"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let csv_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .args([
+            "--format",
+            "csv",
+            "--kind",
+            "file-write",
+            "--process",
+            "22222222-2222-2222-2222-222222222222",
+            "--output",
+        ])
+        .arg(&csv_path)
+        .output()
+        .unwrap();
+    assert!(
+        csv_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&csv_run.stderr)
+    );
+    let csv_body = fs::read_to_string(&csv_path).unwrap();
+    assert_eq!(csv_body.lines().count(), 2);
+    assert!(csv_body.contains("demo-output.txt"));
+    assert!(!csv_body.contains("example.org"));
+
+    let summary_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .args(["--format", "summary", "--kind", "dns-query"])
+        .output()
+        .unwrap();
+    assert!(summary_run.status.success());
+    let summary_out = String::from_utf8_lossy(&summary_run.stdout);
+    assert!(summary_out.contains("events=1/4"));
+    assert!(summary_out.contains("example.org"));
+
+    let md_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .args(["--demo", "--format", "md"])
+        .output()
+        .unwrap();
+    assert!(md_run.status.success());
+    let md_out = String::from_utf8_lossy(&md_run.stdout);
+    assert!(md_out.contains("# VespDex Behavior Summary"));
+    assert!(md_out.contains("Observed Kind Counts"));
+
+    // Verify comparison output includes processDeltas when comparing different recordings.
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let diff = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .arg("--compare")
+        .arg(examples.join("review-followup.json"))
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    let diff_json: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert!(diff_json["processDeltas"].is_array());
+    assert!(!diff_json["processDeltas"].as_array().unwrap().is_empty());
+}

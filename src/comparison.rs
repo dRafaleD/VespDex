@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -60,6 +60,63 @@ impl Count {
     }
 }
 
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ProcessChange {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProcessDelta<'a> {
+    pub(crate) guid: &'a str,
+    pub(crate) status: ProcessChange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_image: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) other_image: Option<&'a str>,
+    pub(crate) base_events: usize,
+    pub(crate) other_events: usize,
+    pub(crate) delta: isize,
+}
+
+pub(crate) fn compute_process_deltas<'a>(
+    base: &'a Report,
+    other: &'a Report,
+) -> Vec<ProcessDelta<'a>> {
+    let mut guids: BTreeSet<&'a str> = base.processes.keys().map(String::as_str).collect();
+    guids.extend(other.processes.keys().map(String::as_str));
+    let mut deltas = Vec::new();
+    for guid in guids {
+        let left = base.processes.get(guid);
+        let right = other.processes.get(guid);
+        let base_events = left.map_or(0, |p| p.counts.values().sum());
+        let other_events = right.map_or(0, |p| p.counts.values().sum());
+        let base_image = left.and_then(|p| p.image.as_deref());
+        let other_image = right.and_then(|p| p.image.as_deref());
+        let status = match (left, right) {
+            (None, Some(_)) => ProcessChange::Added,
+            (Some(_), None) => ProcessChange::Removed,
+            (Some(_), Some(_)) if base_events != other_events || base_image != other_image => {
+                ProcessChange::Changed
+            }
+            _ => continue,
+        };
+        deltas.push(ProcessDelta {
+            guid,
+            status,
+            base_image,
+            other_image,
+            base_events,
+            other_events,
+            delta: other_events as isize - base_events as isize,
+        });
+    }
+    deltas
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary<'a> {
@@ -74,6 +131,7 @@ pub(crate) struct Summary<'a> {
     unattributed_events: Count,
     processes_without_start: Count,
     processes_with_unseen_parent: Count,
+    process_deltas: Vec<ProcessDelta<'a>>,
 }
 
 impl<'a> Summary<'a> {
@@ -91,6 +149,7 @@ impl<'a> Summary<'a> {
                 )
             })
             .collect();
+        let process_deltas = compute_process_deltas(base, other);
         Self {
             kind: "vespdex-behavior-comparison",
             schema_version: 1,
@@ -112,6 +171,7 @@ impl<'a> Summary<'a> {
                 base.coverage.processes_with_unseen_parent,
                 other.coverage.processes_with_unseen_parent,
             ),
+            process_deltas,
         }
     }
 }

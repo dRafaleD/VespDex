@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText, Vec2};
 
 use crate::{
     EventKind, Report,
-    comparison::{Identity, identity},
+    comparison::{Identity, ProcessChange, compute_process_deltas, identity},
 };
 
 use super::{Comparison, Language, Palette, elapsed_label, event_label, process_image};
@@ -133,6 +133,47 @@ pub(super) fn show(
                 }
             });
     });
+    let process_deltas = compute_process_deltas(base, other);
+    if !process_deltas.is_empty() {
+        ui.add_space(8.0);
+        palette.panel(palette.surface, 12, 10).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong(lang.text("Süreç farkları", "Process differences"));
+            egui::Grid::new("comparison-processes")
+                .min_col_width(48.0)
+                .spacing(Vec2::new(14.0, 4.0))
+                .striped(true)
+                .show(ui, |ui| {
+                    for label in [
+                        lang.text("Durum", "Status"),
+                        lang.text("Süreç / GUID", "Process / GUID"),
+                        lang.text("1. kayıt", "Recording 1"),
+                        lang.text("2. kayıt", "Recording 2"),
+                        lang.text("Fark", "Delta"),
+                    ] {
+                        ui.strong(label);
+                    }
+                    ui.end_row();
+                    for item in process_deltas {
+                        let status = match item.status {
+                            ProcessChange::Added => lang.text("Eklendi", "Added"),
+                            ProcessChange::Removed => lang.text("Çıktı", "Removed"),
+                            ProcessChange::Changed => lang.text("Değişti", "Changed"),
+                        };
+                        let name = item.other_image.or(item.base_image).unwrap_or(item.guid);
+                        ui.label(status);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{name} ({})", &item.guid[..8])).monospace(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(item.guid);
+                        count_values(ui, item.base_events, item.other_events, palette);
+                    }
+                });
+        });
+    }
     if let Some(review) = &mut comparison.event_review {
         ui.add_space(8.0);
         let heading = ui.heading(format!(

@@ -6,11 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod comparison;
+mod csv_export;
 #[cfg(windows)]
 mod gui;
 mod terminal;
@@ -19,6 +20,36 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EVENTS: usize = 2_000;
 const MAX_DETAIL: usize = 1_024;
 const REPORT_KIND: &str = "asphdex-behavior-report";
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliFormat {
+    Json,
+    Csv,
+    Summary,
+    Md,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum EventKindArg {
+    ProcessStart,
+    FileWrite,
+    RegistryWrite,
+    NetworkConnection,
+    DnsQuery,
+}
+
+impl EventKindArg {
+    fn into_kind(self) -> EventKind {
+        match self {
+            Self::ProcessStart => EventKind::ProcessStart,
+            Self::FileWrite => EventKind::FileWrite,
+            Self::RegistryWrite => EventKind::RegistryWrite,
+            Self::NetworkConnection => EventKind::NetworkConnection,
+            Self::DnsQuery => EventKind::DnsQuery,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about = "Analyze recorded runtime telemetry offline")]
@@ -32,7 +63,16 @@ struct Args {
     /// Compare the recording to a second JSON capture or report
     #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo"])]
     compare: Option<PathBuf>,
-    /// Save the JSON report to a new file instead of writing to stdout
+    /// Output format (json preserves the complete asphdex-behavior-report v1 schema)
+    #[arg(short, long, value_enum, default_value_t = CliFormat::Json, conflicts_with_all = ["gui", "validate"])]
+    format: CliFormat,
+    /// Filter events by kind when exporting csv, summary, or md
+    #[arg(long = "kind", value_enum, conflicts_with_all = ["gui", "validate", "compare"])]
+    kind: Option<EventKindArg>,
+    /// Filter events by process GUID when exporting csv, summary, or md
+    #[arg(long = "process", value_name = "GUID", conflicts_with_all = ["gui", "validate", "compare"])]
+    process: Option<String>,
+    /// Save the output to a new file instead of writing to stdout
     #[arg(short, long, conflicts_with = "gui")]
     output: Option<PathBuf>,
     /// Validate a telemetry capture or behavior report without writing report JSON
@@ -434,6 +474,117 @@ fn save_report_bytes(bytes: &[u8], destination: &Path) -> Result<()> {
     Ok(())
 }
 
+fn render_summary(report: &Report, events: &[&Event], filtered: bool, markdown: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if markdown {
+        let _ = writeln!(out, "# VespDex Behavior Summary (`{}`)", report.case_id);
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "- **Schema**: `{}` v{}",
+            report.kind, report.schema_version
+        );
+        let _ = writeln!(out, "- **Sample SHA-256**: `{}`", report.sample_sha256);
+        let _ = writeln!(out, "- **Source**: `{}`", report.source);
+        if let Some(window) = &report.capture_window {
+            let _ = writeln!(
+                out,
+                "- **Capture window**: `{}` .. `{}`",
+                window.start, window.end
+            );
+        }
+        let _ = writeln!(
+            out,
+            "- **Events**: {}{} (unattributed={}, processes={}, completeness={})",
+            events.len(),
+            if filtered {
+                format!(" of {}", report.events.len())
+            } else {
+                String::new()
+            },
+            report.unattributed_event_count,
+            report.processes.len(),
+            report.coverage.completeness
+        );
+        let _ = writeln!(
+            out,
+            "- **Coverage note**: Missing start={}, unseen parent={}",
+            report.coverage.processes_without_start, report.coverage.processes_with_unseen_parent
+        );
+        let _ = writeln!(out, "\n## Observed Kind Counts\n");
+        let _ = writeln!(out, "| Event kind | Count |\n| --- | ---: |");
+        for (kind, count) in &report.coverage.observed_kind_counts {
+            let _ = writeln!(out, "| `{kind}` | {count} |");
+        }
+        if !events.is_empty() {
+            let _ = writeln!(out, "\n## Events ({})\n", events.len());
+            for event in events.iter().take(100) {
+                let _ = writeln!(
+                    out,
+                    "- `{}` `{}` — `{}`",
+                    event.timestamp,
+                    event.kind.key(),
+                    event.detail.replace('`', "'")
+                );
+            }
+            if events.len() > 100 {
+                let _ = writeln!(out, "- ... ({} more events omitted)", events.len() - 100);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "\n> Neutral telemetry record; provides no malware verdict."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "VespDex case={} sha256={} source={}",
+            report.case_id, report.sample_sha256, report.source
+        );
+        let _ = writeln!(
+            out,
+            "events={}{} processes={} unattributed={} completeness={} missing_start={} unseen_parent={}",
+            events.len(),
+            if filtered {
+                format!("/{}", report.events.len())
+            } else {
+                String::new()
+            },
+            report.processes.len(),
+            report.unattributed_event_count,
+            report.coverage.completeness,
+            report.coverage.processes_without_start,
+            report.coverage.processes_with_unseen_parent
+        );
+        for (kind, count) in &report.coverage.observed_kind_counts {
+            let _ = writeln!(out, "  {kind:<20} {count}");
+        }
+        for event in events {
+            let guid = event.process_guid.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  {}  {:<18}  {}  {}",
+                event.timestamp,
+                event.kind.key(),
+                guid,
+                event.detail
+            );
+        }
+    }
+    out
+}
+
+fn write_output(bytes: &[u8], destination: Option<&PathBuf>) -> Result<()> {
+    if let Some(dest) = destination {
+        save_report_bytes(bytes, dest)?;
+    } else {
+        io::stdout().lock().write_all(bytes)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && io::stdin().is_terminal() && io::stdout().is_terminal() {
         return terminal::run();
@@ -445,6 +596,21 @@ fn main() -> Result<()> {
         #[cfg(not(windows))]
         anyhow::bail!("the desktop workspace is available on Windows");
     }
+    if args.kind.is_some() || args.process.is_some() {
+        ensure!(
+            args.format != CliFormat::Json,
+            "--kind and --process require --format csv, summary, or md so raw v1 JSON reports remain unfiltered"
+        );
+    }
+    if args.compare.is_some() {
+        ensure!(
+            args.format == CliFormat::Json,
+            "--compare only supports --format json"
+        );
+    }
+    let process_filter = args.process.as_deref().map(normalize_guid).transpose()?;
+    let kind_filter = args.kind.map(EventKindArg::into_kind);
+
     let report = if args.demo {
         demo_report()?
     } else {
@@ -466,15 +632,39 @@ fn main() -> Result<()> {
     if let Some(path) = args.compare {
         let other = analyze(read_recording(&path).context("unable to read comparison recording")?)?;
         let bytes = encoded_report(&comparison::Summary::new(&report, &other))?;
-        if let Some(destination) = args.output {
-            save_report_bytes(&bytes, &destination)?;
-        } else {
-            io::stdout().lock().write_all(&bytes)?;
+        return write_output(&bytes, args.output.as_ref());
+    }
+    let filtered = kind_filter.is_some() || process_filter.is_some();
+    let matching_events: Vec<&Event> = report
+        .events
+        .iter()
+        .filter(|event| kind_filter.is_none_or(|kind| event.kind == kind))
+        .filter(|event| {
+            process_filter
+                .as_ref()
+                .is_none_or(|guid| event.process_guid.as_ref() == Some(guid))
+        })
+        .collect();
+    match args.format {
+        CliFormat::Json => {
+            if let Some(destination) = args.output {
+                save_report(&report, &destination)?;
+            } else {
+                io::stdout().lock().write_all(&encoded_report(&report)?)?;
+            }
         }
-    } else if let Some(destination) = args.output {
-        save_report(&report, &destination)?;
-    } else {
-        io::stdout().lock().write_all(&encoded_report(&report)?)?;
+        CliFormat::Csv => {
+            let csv = csv_export::encode(&report, matching_events.into_iter());
+            write_output(csv.as_bytes(), args.output.as_ref())?;
+        }
+        CliFormat::Summary => {
+            let text = render_summary(&report, &matching_events, filtered, false);
+            write_output(text.as_bytes(), args.output.as_ref())?;
+        }
+        CliFormat::Md => {
+            let md = render_summary(&report, &matching_events, filtered, true);
+            write_output(md.as_bytes(), args.output.as_ref())?;
+        }
     }
     Ok(())
 }
