@@ -35,6 +35,9 @@ struct Args {
     /// Save the JSON report to a new file instead of writing to stdout
     #[arg(short, long, conflicts_with = "gui")]
     output: Option<PathBuf>,
+    /// Validate a telemetry capture or behavior report without writing report JSON
+    #[arg(long, conflicts_with_all = ["gui", "output", "compare"])]
+    validate: bool,
     /// Open the Windows desktop workspace
     #[arg(long)]
     gui: bool,
@@ -448,6 +451,18 @@ fn main() -> Result<()> {
         let recording = args.capture.context("a telemetry recording is required")?;
         analyze(read_recording(&recording).context("unable to read recording")?)?
     };
+    if args.validate {
+        let bytes = encoded_report(&report)?;
+        println!(
+            "valid asphdex-behavior-report v{} case={} sha256={} events={} bytes={}",
+            report.schema_version,
+            report.case_id,
+            report.sample_sha256,
+            report.events.len(),
+            bytes.len()
+        );
+        return Ok(());
+    }
     if let Some(path) = args.compare {
         let other = analyze(read_recording(&path).context("unable to read comparison recording")?)?;
         let bytes = encoded_report(&comparison::Summary::new(&report, &other))?;

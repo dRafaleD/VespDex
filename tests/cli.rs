@@ -338,3 +338,105 @@ fn invalid_capture_does_not_create_an_output_file() {
     assert!(!report.exists());
     assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn validates_captures_and_reports_without_writing_report_json() {
+    let workspace = tempfile::tempdir().unwrap();
+    let capture_path = workspace.path().join("capture.json");
+    let report_path = workspace.path().join("report.json");
+    let invalid_path = workspace.path().join("invalid.json");
+    fs::write(&capture_path, include_bytes!("../examples/capture.json")).unwrap();
+    fs::write(&invalid_path, b"{}").unwrap();
+
+    let validated = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg("--validate")
+        .arg(&capture_path)
+        .output()
+        .unwrap();
+    assert!(
+        validated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&validated.stdout);
+    assert!(stdout.contains("valid asphdex-behavior-report v1"));
+    assert!(stdout.contains("events=4"));
+
+    let exported = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&capture_path)
+        .arg("-o")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(exported.status.success());
+
+    let reopened = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg("--validate")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(reopened.status.success());
+
+    let rejected = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg("--validate")
+        .arg(&invalid_path)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+}
+
+#[test]
+fn processes_kinedex_style_multiprocess_and_unattributed_telemetry() {
+    let input = json!({
+        "schemaVersion": 1,
+        "caseId": "kinedex-ec-001",
+        "sampleSha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "source": "kinedex-dry-run",
+        "events": [
+            {
+                "timestamp": "2026-11-29T10:00:01Z",
+                "kind": "process-start",
+                "detail": "C:\\Sandbox\\dropper.exe",
+                "processGuid": "{11111111-1111-1111-1111-111111111111}"
+            },
+            {
+                "timestamp": "2026-11-29T10:00:02Z",
+                "kind": "process-start",
+                "detail": "C:\\Windows\\System32\\cmd.exe",
+                "processGuid": "{22222222-2222-2222-2222-222222222222}",
+                "parentProcessGuid": "{11111111-1111-1111-1111-111111111111}"
+            },
+            {
+                "timestamp": "2026-11-29T10:00:03Z",
+                "kind": "registry-write",
+                "detail": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Updater",
+                "processGuid": "{22222222-2222-2222-2222-222222222222}"
+            },
+            {
+                "timestamp": "2026-11-29T10:00:04Z",
+                "kind": "dns-query",
+                "detail": "c2.invalid"
+            }
+        ]
+    });
+
+    let first = run(&serde_json::to_vec(&input).unwrap());
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(parsed["sampleSha256"], "a".repeat(64));
+    assert_eq!(parsed["unattributedEventCount"], 1);
+    assert_eq!(parsed["coverage"]["processesWithoutStart"], 0);
+    assert_eq!(parsed["coverage"]["processesWithUnseenParent"], 0);
+    assert_eq!(
+        parsed["processes"]["22222222-2222-2222-2222-222222222222"]["parentProcessGuid"],
+        "11111111-1111-1111-1111-111111111111"
+    );
+
+    let reopened = run(&first.stdout);
+    assert!(reopened.status.success());
+    assert_eq!(reopened.stdout, first.stdout);
+}
