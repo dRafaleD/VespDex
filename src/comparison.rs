@@ -238,6 +238,22 @@ pub(crate) fn render_markdown(base: &Report, other: &Report) -> String {
         other.unattributed_event_count,
         other.unattributed_event_count as isize - base.unattributed_event_count as isize
     );
+    let _ = writeln!(
+        out,
+        "| processes_without_start | {} | {} | {:+} |",
+        base.coverage.processes_without_start,
+        other.coverage.processes_without_start,
+        other.coverage.processes_without_start as isize
+            - base.coverage.processes_without_start as isize
+    );
+    let _ = writeln!(
+        out,
+        "| processes_with_unseen_parent | {} | {} | {:+} |",
+        base.coverage.processes_with_unseen_parent,
+        other.coverage.processes_with_unseen_parent,
+        other.coverage.processes_with_unseen_parent as isize
+            - base.coverage.processes_with_unseen_parent as isize
+    );
     let deltas = compute_process_deltas(base, other);
     if !deltas.is_empty() {
         let _ = writeln!(out, "\n## Process Differences ({})\n", deltas.len());
