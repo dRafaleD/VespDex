@@ -27,7 +27,7 @@ pub struct SysmonProcess {
 struct ParsedSysmonEvent {
     id: u16,
     timestamp: String,
-    process_guid: String,
+    process_guid: Option<String>,
     parent_process_guid: Option<String>,
     fields: BTreeMap<String, String>,
 }
@@ -70,9 +70,11 @@ pub fn list_processes(xml: &str) -> Result<Vec<SysmonProcess>> {
         if image.len() > MAX_DETAIL || image.chars().any(char::is_control) {
             continue;
         }
-        if seen.insert(event.process_guid.clone()) {
+        if let Some(guid) = event.process_guid.clone()
+            && seen.insert(guid.clone())
+        {
             processes.push(SysmonProcess {
-                guid: event.process_guid,
+                guid,
                 image: image.to_owned(),
                 sha256,
                 timestamp: event.timestamp,
@@ -101,19 +103,18 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
     let mut starts: HashMap<String, &ParsedSysmonEvent> = HashMap::new();
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     for event in &events {
-        if event.id == 1 {
-            if starts.contains_key(&event.process_guid) {
-                bail!(
-                    "duplicate process start GUID in Sysmon XML capture: {}",
-                    event.process_guid
-                );
+        if event.id == 1
+            && let Some(guid) = &event.process_guid
+        {
+            if starts.contains_key(guid) {
+                bail!("duplicate process start GUID in Sysmon XML capture: {guid}");
             }
-            starts.insert(event.process_guid.clone(), event);
+            starts.insert(guid.clone(), event);
             if let Some(parent) = &event.parent_process_guid {
                 children
                     .entry(parent.clone())
                     .or_default()
-                    .push(event.process_guid.clone());
+                    .push(guid.clone());
             }
         }
     }
@@ -140,7 +141,11 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
 
     let mut timeline = Vec::new();
     for event in &events {
-        if !selected_guids.contains(&event.process_guid) {
+        let include = match &event.process_guid {
+            Some(guid) => selected_guids.contains(guid),
+            None => event.timestamp >= root_start.timestamp,
+        };
+        if !include {
             continue;
         }
         let (kind, detail) = match map_event_kind_and_detail(event)? {
@@ -156,8 +161,10 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
             // VespDex allows at most one `process-start` event per `processGuid`,
             // so ProcessTerminate (5), ImageLoaded (7), CreateRemoteThread (8),
             // ProcessAccess (10), and ProcessTampering (25) record the GUID in detail instead.
-            if !matches!(event.id, 5 | 7 | 8 | 10 | 25) {
-                map.insert("processGuid".to_owned(), json!(event.process_guid));
+            if !matches!(event.id, 5 | 7 | 8 | 10 | 25)
+                && let Some(guid) = &event.process_guid
+            {
+                map.insert("processGuid".to_owned(), json!(guid));
             }
             if event.id == 1
                 && let Some(parent) = &event.parent_process_guid
@@ -304,7 +311,8 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
-            let mut detail = format!("process-stop: {image} guid={}", event.process_guid);
+            let guid = event.process_guid.as_deref().unwrap_or("-");
+            let mut detail = format!("process-stop: {image} guid={guid}");
             if let Some(pid) = event
                 .fields
                 .get("ProcessId")
@@ -316,6 +324,38 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
             }
             ("process-start", detail)
         }
+        6 => {
+            let img = event
+                .fields
+                .get("ImageLoaded")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if img.is_empty() {
+                ("file-write", String::new())
+            } else {
+                let mut detail = format!("driver-load: {img}");
+                if let Some(signed) = event
+                    .fields
+                    .get("Signed")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" signed={signed}"));
+                }
+                if let Some(status) = event
+                    .fields
+                    .get("SignatureStatus")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" status={status}"));
+                }
+                ("file-write", detail)
+            }
+        }
         7 => {
             let img = event
                 .fields
@@ -326,7 +366,8 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
             if img.is_empty() {
                 ("process-start", String::new())
             } else {
-                let mut detail = format!("image-load: {img} guid={}", event.process_guid);
+                let guid = event.process_guid.as_deref().unwrap_or("-");
+                let mut detail = format!("image-load: {img} guid={guid}");
                 if let Some(signed) = event
                     .fields
                     .get("Signed")
@@ -347,7 +388,8 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
-            let mut detail = format!("remote-thread: src={} target={target}", event.process_guid);
+            let src_guid = event.process_guid.as_deref().unwrap_or("-");
+            let mut detail = format!("remote-thread: src={src_guid} target={target}");
             if let Some(tguid) = event
                 .fields
                 .get("TargetProcessGuid")
@@ -383,7 +425,8 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
-            let mut detail = format!("process-access: src={} target={target}", event.process_guid);
+            let src_guid = event.process_guid.as_deref().unwrap_or("-");
+            let mut detail = format!("process-access: src={src_guid} target={target}");
             if let Some(access) = event
                 .fields
                 .get("GrantedAccess")
@@ -438,10 +481,52 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 ("file-write", format!("named-pipe: {pipe}"))
             }
         }
+        19..=21 => {
+            let op = event
+                .fields
+                .get("Operation")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("WmiEvent");
+            let mut detail = format!("wmi-event: id={} op={op}", event.id);
+            for key in ["Name", "Destination", "Filter", "Consumer", "Query"] {
+                if let Some(val) = event
+                    .fields
+                    .get(key)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" {key}={val}"));
+                }
+            }
+            ("registry-write", detail)
+        }
         22 => (
             "dns-query",
             event.fields.get("QueryName").cloned().unwrap_or_default(),
         ),
+        24 => {
+            let session = event
+                .fields
+                .get("Session")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let client = event
+                .fields
+                .get("ClientInfo")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            (
+                "file-write",
+                format!("clipboard: session={session} client={client}"),
+            )
+        }
         23 | 26 => {
             let target = event
                 .fields
@@ -480,12 +565,10 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
+            let guid = event.process_guid.as_deref().unwrap_or("-");
             (
                 "process-start",
-                format!(
-                    "process-tampering: {kind_tamper} {image} guid={}",
-                    event.process_guid
-                ),
+                format!("process-tampering: {kind_tamper} {image} guid={guid}"),
             )
         }
         _ => return Ok(None),
@@ -539,7 +622,7 @@ fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
     }
     ensure!(
         !events.is_empty(),
-        "no supported Sysmon events (Event ID 1, 2, 3, 5, 7, 8, 10, 11, 12-14, 15, 17-18, 22, 23, 25, 26) found in XML"
+        "no supported Sysmon events (Event ID 1, 2, 3, 5, 6, 7, 8, 10, 11, 12-14, 15, 17-26) found in XML"
     );
     Ok(events)
 }
@@ -566,7 +649,28 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
     };
     if !matches!(
         id,
-        1 | 2 | 3 | 5 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 22 | 23 | 25 | 26
+        1 | 2
+            | 3
+            | 5
+            | 6
+            | 7
+            | 8
+            | 10
+            | 11
+            | 12
+            | 13
+            | 14
+            | 15
+            | 17
+            | 18
+            | 19
+            | 20
+            | 21
+            | 22
+            | 23
+            | 24
+            | 25
+            | 26
     ) {
         return Ok(None);
     }
@@ -606,15 +710,17 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
         pos = open_end + 1 + close_rel + "</Data>".len();
     }
 
-    let Some(raw_guid) = fields
+    let raw_guid = fields
         .get("ProcessGuid")
         .or_else(|| fields.get("SourceProcessGuid"))
-        .map(String::as_str)
-    else {
-        return Ok(None);
-    };
-    let Ok(process_guid) = normalize_guid(raw_guid) else {
-        return Ok(None);
+        .map(String::as_str);
+    let process_guid = match raw_guid {
+        Some(raw) => match normalize_guid(raw) {
+            Ok(g) => Some(g),
+            Err(_) => return Ok(None),
+        },
+        None if matches!(id, 6 | 19 | 20 | 21) => None,
+        None => return Ok(None),
     };
     let parent_process_guid = fields
         .get("ParentProcessGuid")
@@ -1063,5 +1169,83 @@ mod tests {
                 .starts_with("process-tampering:")
         );
         assert!(evs[3].get("processGuid").is_none());
+    }
+
+    #[test]
+    fn converts_sysmon_event_ids_6_19_20_21_24() {
+        let xml = r#"<Events>
+  <Event>
+    <System><EventID>6</EventID><TimeCreated SystemTime="2026-11-30T11:59:59Z"/></System>
+    <EventData>
+      <Data Name="ImageLoaded">C:\Windows\System32\drivers\prior.sys</Data>
+      <Data Name="Signed">true</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-30T12:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{eeee1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Temp\wmi_dropper.exe</Data>
+      <Data Name="Hashes">SHA256=EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>6</EventID><TimeCreated SystemTime="2026-11-30T12:00:01Z"/></System>
+    <EventData>
+      <Data Name="ImageLoaded">C:\Temp\unsigned_rootkit.sys</Data>
+      <Data Name="Signed">false</Data>
+      <Data Name="SignatureStatus">Invalid</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>21</EventID><TimeCreated SystemTime="2026-11-30T12:00:02Z"/></System>
+    <EventData>
+      <Data Name="Operation">Created</Data>
+      <Data Name="Consumer">CommandLineEventConsumer.Name="Persist"</Data>
+      <Data Name="Filter">__EventFilter.Name="BootFilter"</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>24</EventID><TimeCreated SystemTime="2026-11-30T12:00:03Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{eeee1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Session">1</Data>
+      <Data Name="ClientInfo">C:\Temp\wmi_dropper.exe</Data>
+    </EventData>
+  </Event>
+</Events>"#;
+        let json = convert_xml_to_capture_json(
+            xml,
+            "eeee1111-1111-1111-1111-111111111111",
+            "sysmon-wmi-drv-case",
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let evs = val["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 4);
+        assert!(
+            evs[1]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("driver-load:")
+        );
+        assert!(evs[1].get("processGuid").is_none());
+        assert_eq!(evs[2]["kind"], "registry-write");
+        assert!(
+            evs[2]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("wmi-event: id=21")
+        );
+        assert!(
+            evs[3]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("clipboard: session=1")
+        );
+        assert_eq!(
+            evs[3]["processGuid"],
+            "eeee1111-1111-1111-1111-111111111111"
+        );
     }
 }

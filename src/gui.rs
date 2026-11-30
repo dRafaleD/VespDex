@@ -1448,6 +1448,57 @@ impl Workspace {
                     lang.text("ilişkisiz", "unattributed"),
                     stats.unattributed
                 ));
+                let parsed_times: Vec<i128> = report
+                    .events
+                    .iter()
+                    .filter_map(|e| {
+                        time::OffsetDateTime::parse(
+                            &e.timestamp,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                        .map(|t| t.unix_timestamp_nanos())
+                    })
+                    .collect();
+                if let (Some(&t_min), Some(&t_max)) =
+                    (parsed_times.iter().min(), parsed_times.iter().max())
+                    && !parsed_times.is_empty()
+                {
+                    let mut buckets = [0usize; 12];
+                    let span = (t_max - t_min).max(1);
+                    for ts in &parsed_times {
+                        let idx = (((*ts - t_min) * 11) / span).clamp(0, 11) as usize;
+                        buckets[idx] += 1;
+                    }
+                    let peak = buckets.iter().copied().max().unwrap_or(1).max(1);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(lang.text(
+                            "Zaman yoğunluğu (12 dilim)",
+                            "Activity histogram (12 buckets)",
+                        ))
+                        .color(palette.muted),
+                    );
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().min(360.0), 34.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rect, 2, palette.bg);
+                    let col_w = rect.width() / 12.0;
+                    for (i, &cnt) in buckets.iter().enumerate() {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let bar_h = (cnt as f32 / peak as f32) * (rect.height() - 6.0);
+                        let min_x = rect.min.x + i as f32 * col_w + 2.0;
+                        let max_x = rect.min.x + (i + 1) as f32 * col_w - 2.0;
+                        let bar = egui::Rect::from_min_max(
+                            egui::pos2(min_x, rect.max.y - 3.0 - bar_h),
+                            egui::pos2(max_x.max(min_x + 2.0), rect.max.y - 3.0),
+                        );
+                        ui.painter().rect_filled(bar, 1, palette.accent);
+                    }
+                }
                 if !stats.top_processes.is_empty() {
                     ui.add_space(6.0);
                     ui.strong(lang.text("En aktif süreçler", "Top active processes"));
