@@ -68,6 +68,9 @@ struct Args {
     /// Compare the recording to a second JSON capture or report
     #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo", "list_processes"])]
     compare: Option<PathBuf>,
+    /// Merge events from a second JSON capture or report into one chronological capture
+    #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo", "compare", "list_processes"])]
+    merge: Option<PathBuf>,
     /// Output format (json preserves the complete asphdex-behavior-report v1 schema)
     #[arg(short, long, value_enum, default_value_t = CliFormat::Json, conflicts_with_all = ["gui", "validate", "list_processes"])]
     format: CliFormat,
@@ -466,6 +469,128 @@ fn demo_report() -> Result<Report> {
     analyze(serde_json::from_str(include_str!(
         "../examples/capture.json"
     ))?)
+}
+
+fn combine_sources(primary: &str, secondary: &str) -> String {
+    let a = primary.trim();
+    let b = secondary.trim();
+    if a.is_empty() {
+        return b.to_owned();
+    }
+    if b.is_empty() || a.eq_ignore_ascii_case(b) {
+        return a.to_owned();
+    }
+    let combined = format!("{a} + {b}");
+    if combined.len() <= 256 {
+        combined
+    } else {
+        a.to_owned()
+    }
+}
+
+fn merge_capture_windows(
+    primary: Option<CaptureWindow>,
+    secondary: Option<CaptureWindow>,
+) -> Result<Option<CaptureWindow>> {
+    match (primary, secondary) {
+        (Some(a), Some(b)) => {
+            let (a_start, a_end) = a.bounds()?;
+            let (b_start, b_end) = b.bounds()?;
+            let start = if a_start <= b_start { a.start } else { b.start };
+            let end = if a_end >= b_end { a.end } else { b.end };
+            Ok(Some(CaptureWindow { start, end }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn event_identity(event: &Event) -> (String, &'static str, String, Option<String>, Option<String>) {
+    let guid = event
+        .process_guid
+        .as_deref()
+        .and_then(|g| normalize_guid(g).ok())
+        .or_else(|| event.process_guid.clone());
+    let parent = event
+        .parent_process_guid
+        .as_deref()
+        .and_then(|g| normalize_guid(g).ok())
+        .or_else(|| event.parent_process_guid.clone());
+    (
+        event.timestamp.clone(),
+        event.kind.key(),
+        event.detail.clone(),
+        guid,
+        parent,
+    )
+}
+
+fn merge_captures(primary: Capture, secondary: Capture) -> Result<Capture> {
+    ensure!(
+        primary.schema_version == 1 && secondary.schema_version == 1,
+        "unsupported capture schema version"
+    );
+    let zero_hash = "0".repeat(64);
+    let sample_sha256 = if primary
+        .sample_sha256
+        .eq_ignore_ascii_case(&secondary.sample_sha256)
+    {
+        primary.sample_sha256.to_ascii_lowercase()
+    } else if primary.sample_sha256 == zero_hash {
+        secondary.sample_sha256.to_ascii_lowercase()
+    } else if secondary.sample_sha256 == zero_hash {
+        primary.sample_sha256.to_ascii_lowercase()
+    } else {
+        anyhow::bail!(
+            "cannot merge recordings with different sample SHA-256 hashes ({} vs {})",
+            primary.sample_sha256,
+            secondary.sample_sha256
+        );
+    };
+
+    let capture_window = merge_capture_windows(primary.capture_window, secondary.capture_window)?;
+    let source = combine_sources(&primary.source, &secondary.source);
+
+    let mut seen_events = HashSet::new();
+    let mut primary_starts = HashSet::new();
+    let mut events = Vec::with_capacity(primary.events.len() + secondary.events.len());
+
+    for event in primary.events {
+        if matches!(event.kind, EventKind::ProcessStart)
+            && let Some(guid) = event
+                .process_guid
+                .as_deref()
+                .and_then(|g| normalize_guid(g).ok())
+        {
+            primary_starts.insert(guid);
+        }
+        seen_events.insert(event_identity(&event));
+        events.push(event);
+    }
+
+    for event in secondary.events {
+        if matches!(event.kind, EventKind::ProcessStart)
+            && let Some(guid) = event
+                .process_guid
+                .as_deref()
+                .and_then(|g| normalize_guid(g).ok())
+            && primary_starts.contains(&guid)
+        {
+            continue;
+        }
+        let id = event_identity(&event);
+        if seen_events.insert(id) {
+            events.push(event);
+        }
+    }
+
+    Ok(Capture {
+        schema_version: 1,
+        case_id: primary.case_id,
+        sample_sha256,
+        source,
+        capture_window,
+        events,
+    })
 }
 
 fn save_report(report: &Report, destination: &Path) -> Result<()> {
@@ -1068,13 +1193,13 @@ fn main() -> Result<()> {
         demo_report()?
     } else {
         let recording = args.capture.context("a telemetry recording is required")?;
-        if recording == Path::new("-") {
+        let mut primary = if recording == Path::new("-") {
             ensure!(
                 args.process_guid.is_none(),
                 "--process-guid requires a Sysmon .xml file path, not '-'"
             );
             let bytes = read_bounded_stdin()?;
-            analyze(read_recording_bytes(&bytes).context("unable to read recording from stdin")?)?
+            read_recording_bytes(&bytes).context("unable to read recording from stdin")?
         } else if is_xml_path(&recording) {
             let guid = args
                 .process_guid
@@ -1082,14 +1207,20 @@ fn main() -> Result<()> {
                 .context("--process-guid <GUID> is required when analyzing a Sysmon .xml capture (use --list-processes first to list candidates)")?;
             let xml = sysmon_xml::read_xml_file(&recording)?;
             let capture_json = sysmon_xml::convert_xml_to_capture_json(&xml, guid, &args.case_id)?;
-            analyze(read_recording_bytes(capture_json.as_bytes())?)?
+            read_recording_bytes(capture_json.as_bytes())?
         } else {
             ensure!(
                 args.process_guid.is_none(),
                 "--process-guid requires a Sysmon .xml file"
             );
-            analyze(read_recording(&recording).context("unable to read recording")?)?
+            read_recording(&recording).context("unable to read recording")?
+        };
+        if let Some(merge_path) = &args.merge {
+            let secondary =
+                read_recording(merge_path).context("unable to read recording to merge")?;
+            primary = merge_captures(primary, secondary)?;
         }
+        analyze(primary)?
     };
     if args.validate {
         let bytes = encoded_report(&report)?;

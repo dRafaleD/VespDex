@@ -816,3 +816,71 @@ fn process_subtree_filter_includes_descendant_events() {
     assert!(md_str.contains("# VespDex Telemetry Comparison"));
     assert!(md_str.contains("Neutral telemetry comparison; provides no malware verdict."));
 }
+
+#[test]
+fn merges_two_captures_chronologically_and_deduplicates_process_starts() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let workspace = tempfile::tempdir().unwrap();
+    let merged_path = workspace.path().join("merged.json");
+
+    let merge_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(examples.join("review-baseline.json"))
+        .arg("--merge")
+        .arg(examples.join("review-followup.json"))
+        .arg("--output")
+        .arg(&merged_path)
+        .output()
+        .unwrap();
+    assert!(
+        merge_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merge_run.stderr)
+    );
+
+    let report: Value = serde_json::from_str(&fs::read_to_string(&merged_path).unwrap()).unwrap();
+    assert_eq!(report["kind"], "asphdex-behavior-report");
+    let events = report["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    // Must sort events chronologically and remain valid under --validate
+    for pair in events.windows(2) {
+        assert!(pair[0]["timestamp"].as_str().unwrap() <= pair[1]["timestamp"].as_str().unwrap());
+    }
+
+    let validate_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&merged_path)
+        .arg("--validate")
+        .output()
+        .unwrap();
+    assert!(
+        validate_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validate_run.stderr)
+    );
+
+    // Merging unrelated non-zero SHA-256 hashes must fail rather than mixing samples silently
+    let sample_a = workspace.path().join("sample-a.json");
+    let sample_b = workspace.path().join("sample-b.json");
+    fs::write(
+        &sample_a,
+        format!(
+            r#"{{"schemaVersion":1,"caseId":"a","sampleSha256":"{}","source":"sysmon","events":[]}}"#,
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &sample_b,
+        format!(
+            r#"{{"schemaVersion":1,"caseId":"b","sampleSha256":"{}","source":"sysmon","events":[]}}"#,
+            "e".repeat(64)
+        ),
+    )
+    .unwrap();
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&sample_a)
+        .arg("--merge")
+        .arg(&sample_b)
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+}

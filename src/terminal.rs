@@ -135,6 +135,10 @@ impl Workspace {
                             "    process <GUID>  Inspect one process and its events",
                         ),
                         self.text(
+                            "    subtree <GUID>   Bir süreç ve tüm alt çocuklarını listele",
+                            "    subtree <GUID>  Inspect a process and all descendant children",
+                        ),
+                        self.text(
                             "    tree             Süreç ağacını hiyerarşik olarak göster",
                             "    tree            Display the process hierarchy tree",
                         ),
