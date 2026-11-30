@@ -159,6 +159,10 @@ impl Workspace {
                             "    compare <file>  Compare counts and process diffs against a file",
                         ),
                         self.text(
+                            "    merge <dosya>    İkinci bir kaydı kronolojik olarak birleştir",
+                            "    merge <file>    Merge a second capture chronologically",
+                        ),
+                        self.text(
                             "    validate         Seçili kaydın v1 şemasını doğrula",
                             "    validate        Validate the selected recording against v1",
                         ),
@@ -209,52 +213,7 @@ impl Workspace {
                 self.report = None;
                 self.body = None;
                 let report = analyze(read_recording(path)?)?;
-                let mut lines = vec![
-                    self.text("  ◆ Davranış raporu", "  ◆ Behavior report")
-                        .into(),
-                    String::new(),
-                    format!("    {}: {}", self.text("Vaka", "Case"), report.case_id),
-                    format!("    SHA-256: {}", report.sample_sha256),
-                    format!("    {}: {}", self.text("Kaynak", "Source"), report.source),
-                    format!(
-                        "    {}: {}",
-                        self.text("Olay", "Events"),
-                        report.events.len()
-                    ),
-                    format!(
-                        "    {}: {}",
-                        self.text("İlişkilendirilen süreç", "Attributed processes"),
-                        report.processes.len()
-                    ),
-                    format!(
-                        "    {}: {}",
-                        self.text("Süreci bilinmeyen olay", "Unattributed events"),
-                        report.unattributed_event_count
-                    ),
-                    format!(
-                        "    {}: {} / {}",
-                        self.text(
-                            "Başlangıcı görünmeyen / üst süreci görünmeyen",
-                            "Missing start / missing parent"
-                        ),
-                        report.coverage.processes_without_start,
-                        report.coverage.processes_with_unseen_parent,
-                    ),
-                    String::new(),
-                    self.text(
-                        "    Kayıt kapsamı · eksiksizlik bilinmiyor",
-                        "    Capture coverage · completeness unknown",
-                    )
-                    .into(),
-                ];
-                lines.extend(
-                    report
-                        .coverage
-                        .observed_kind_counts
-                        .iter()
-                        .map(|(kind, count)| format!("    {kind:<22} {count}")),
-                );
-                self.body = Some(lines);
+                self.body = Some(self.render_report_lines(&report));
                 self.report = Some(report);
             }
             "timeline" => self.body = Some(self.timeline(arg)?),
@@ -281,6 +240,21 @@ impl Workspace {
             }
             "window" => self.body = Some(self.window_view(arg)?),
             "compare" => self.body = Some(self.compare_with(arg)?),
+            "merge" => {
+                let base_path = self.capture.as_ref().context("open <file>")?;
+                let extra_path = path_argument(arg)?;
+                let merged = crate::merge_captures(
+                    read_recording(base_path)?,
+                    read_recording(&extra_path)?,
+                )?;
+                let report = analyze(merged)?;
+                self.body = Some(self.render_report_lines(&report));
+                self.report = Some(report);
+                self.status = Some(
+                    self.text("kayıtlar birleştirildi", "captures merged")
+                        .into(),
+                );
+            }
             "validate" => {
                 ensure!(arg.is_empty(), "validate");
                 self.body = Some(self.validate_selected()?);
@@ -304,6 +278,55 @@ impl Workspace {
             ),
         }
         Ok(true)
+    }
+
+    fn render_report_lines(&self, report: &Report) -> Vec<String> {
+        let mut lines = vec![
+            self.text("  ◆ Davranış raporu", "  ◆ Behavior report")
+                .into(),
+            String::new(),
+            format!("    {}: {}", self.text("Vaka", "Case"), report.case_id),
+            format!("    SHA-256: {}", report.sample_sha256),
+            format!("    {}: {}", self.text("Kaynak", "Source"), report.source),
+            format!(
+                "    {}: {}",
+                self.text("Olay", "Events"),
+                report.events.len()
+            ),
+            format!(
+                "    {}: {}",
+                self.text("İlişkilendirilen süreç", "Attributed processes"),
+                report.processes.len()
+            ),
+            format!(
+                "    {}: {}",
+                self.text("Süreci bilinmeyen olay", "Unattributed events"),
+                report.unattributed_event_count
+            ),
+            format!(
+                "    {}: {} / {}",
+                self.text(
+                    "Başlangıcı görünmeyen / üst süreci görünmeyen",
+                    "Missing start / missing parent"
+                ),
+                report.coverage.processes_without_start,
+                report.coverage.processes_with_unseen_parent,
+            ),
+            String::new(),
+            self.text(
+                "    Kayıt kapsamı · eksiksizlik bilinmiyor",
+                "    Capture coverage · completeness unknown",
+            )
+            .into(),
+        ];
+        lines.extend(
+            report
+                .coverage
+                .observed_kind_counts
+                .iter()
+                .map(|(kind, count)| format!("    {kind:<22} {count}")),
+        );
+        lines
     }
 
     fn timeline(&self, filters: &str) -> Result<Vec<String>> {
@@ -1045,5 +1068,16 @@ mod tests {
         run_cmd(&mut ws, &format!("csv \"{}\"", csv_path.display())).unwrap();
         let csv = fs::read_to_string(&csv_path).unwrap();
         assert_eq!(csv.lines().count(), 5);
+
+        let baseline_path = dir.path().join("baseline.json");
+        fs::write(
+            &baseline_path,
+            include_bytes!("../examples/review-baseline.json"),
+        )
+        .unwrap();
+        run_cmd(&mut ws, &format!("open \"{}\"", baseline_path.display())).unwrap();
+        run_cmd(&mut ws, &format!("merge \"{}\"", other_path.display())).unwrap();
+        assert_eq!(ws.status.as_deref(), Some("captures merged"));
+        assert!(ws.report.is_some());
     }
 }
