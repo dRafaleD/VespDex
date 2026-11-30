@@ -270,6 +270,28 @@ pub(crate) fn render_markdown(base: &Report, other: &Report) -> String {
     out
 }
 
+pub(crate) fn render_text_summary(base: &Report, other: &Report) -> String {
+    let sum = Summary::new(base, other);
+    let identity_label = match sum.sample_identity {
+        Identity::Same => "same",
+        Identity::Different => "different",
+        Identity::Unknown => "unknown",
+    };
+    format!(
+        "VespDex Comparison\nbase={} events={} unattributed={}\nother={} events={} unattributed={} (delta={:+})\nsample_identity={identity_label}\nprocesses: base={} other={} delta={:+}\nNeutral telemetry comparison; provides no malware verdict.\n",
+        base.case_id,
+        sum.total_events.base,
+        sum.unattributed_events.base,
+        other.case_id,
+        sum.total_events.other,
+        sum.unattributed_events.other,
+        sum.total_events.delta,
+        sum.processes.base,
+        sum.processes.other,
+        sum.processes.delta,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

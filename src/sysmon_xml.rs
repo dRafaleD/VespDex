@@ -287,6 +287,26 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
             }
             ("network-connection", dest)
         }
+        4 => {
+            let state = event
+                .fields
+                .get("State")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Changed");
+            let mut detail = format!("sysmon-state: state={state}");
+            if let Some(ver) = event
+                .fields
+                .get("Version")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" version={ver}"));
+            }
+            ("registry-write", detail)
+        }
         11 => (
             "file-write",
             event
@@ -688,7 +708,7 @@ fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
     }
     ensure!(
         !events.is_empty(),
-        "no supported Sysmon events (Event ID 1, 2, 3, 5-16, 17-29) found in XML"
+        "no supported Sysmon events (Event ID 1-29) found in XML"
     );
     Ok(events)
 }
@@ -713,7 +733,7 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
     let Ok(id) = id_raw.trim().parse::<u16>() else {
         return Ok(None);
     };
-    if !matches!(id, 1..=3 | 5..=29) {
+    if !matches!(id, 1..=29) {
         return Ok(None);
     }
 
@@ -761,7 +781,7 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
             Ok(g) => Some(g),
             Err(_) => return Ok(None),
         },
-        None if matches!(id, 6 | 16 | 19..=21) => None,
+        None if matches!(id, 4 | 6 | 16 | 19..=21) => None,
         None => return Ok(None),
     };
     let parent_process_guid = fields

@@ -799,4 +799,20 @@ fn process_subtree_filter_includes_descendant_events() {
     assert_eq!(subtree_lines.len(), 4);
     assert!(subtree_lines.iter().any(|l| l.contains("demo-worker.exe")));
     assert!(subtree_lines.iter().any(|l| l.contains("example.org")));
+
+    let cmp_md = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(examples.join("review-baseline.json"))
+        .arg("--compare")
+        .arg(examples.join("review-followup.json"))
+        .args(["--format", "md"])
+        .output()
+        .unwrap();
+    assert!(
+        cmp_md.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cmp_md.stderr)
+    );
+    let md_str = String::from_utf8_lossy(&cmp_md.stdout);
+    assert!(md_str.contains("# VespDex Telemetry Comparison"));
+    assert!(md_str.contains("Neutral telemetry comparison; provides no malware verdict."));
 }

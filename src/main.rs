@@ -1033,8 +1033,11 @@ fn main() -> Result<()> {
     }
     if args.compare.is_some() {
         ensure!(
-            args.format == CliFormat::Json,
-            "--compare only supports --format json"
+            matches!(
+                args.format,
+                CliFormat::Json | CliFormat::Md | CliFormat::Summary
+            ),
+            "--compare supports --format json, md, or summary"
         );
     }
     let process_filter = args.process.as_deref().map(normalize_guid).transpose()?;
@@ -1102,8 +1105,21 @@ fn main() -> Result<()> {
     }
     if let Some(path) = args.compare {
         let other = analyze(read_recording(&path).context("unable to read comparison recording")?)?;
-        let bytes = encoded_report(&comparison::Summary::new(&report, &other))?;
-        return write_output(&bytes, args.output.as_ref());
+        return match args.format {
+            CliFormat::Json => {
+                let bytes = encoded_report(&comparison::Summary::new(&report, &other))?;
+                write_output(&bytes, args.output.as_ref())
+            }
+            CliFormat::Md => {
+                let md = comparison::render_markdown(&report, &other);
+                write_output(md.as_bytes(), args.output.as_ref())
+            }
+            CliFormat::Summary => {
+                let text = comparison::render_text_summary(&report, &other);
+                write_output(text.as_bytes(), args.output.as_ref())
+            }
+            _ => unreachable!(),
+        };
     }
     let filtered = kind_filter.is_some()
         || process_filter.is_some()

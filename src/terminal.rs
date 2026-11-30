@@ -260,6 +260,7 @@ impl Workspace {
                 self.body = Some(self.processes()?);
             }
             "process" => self.body = Some(self.process_detail(arg)?),
+            "subtree" => self.body = Some(self.subtree_view(arg)?),
             "tree" => {
                 ensure!(arg.is_empty(), "tree");
                 self.body = Some(self.tree_view()?);
@@ -345,6 +346,41 @@ impl Workspace {
                     .into(),
             );
         }
+        Ok(lines)
+    }
+
+    fn subtree_view(&self, raw_guid: &str) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let root_guid = normalize_guid(raw_guid.trim())?;
+        let tree = crate::collect_process_subtree(report, &root_guid);
+        let mut lines = vec![
+            format!("  ◆ {}: {root_guid}", self.text("Alt ağaç", "Subtree")),
+            String::new(),
+        ];
+        let mut count = 0usize;
+        for event in &report.events {
+            if !event
+                .process_guid
+                .as_deref()
+                .is_some_and(|g| tree.contains(g))
+            {
+                continue;
+            }
+            count += 1;
+            let guid = event.process_guid.as_deref().unwrap_or("-");
+            lines.push(format!(
+                "    {}  {}  {}  {}",
+                event.timestamp,
+                event.kind.key(),
+                &guid[..guid.len().min(8)],
+                event.detail
+            ));
+        }
+        lines[1] = format!(
+            "    {count} / {} {}",
+            report.events.len(),
+            self.text("olay", "events")
+        );
         Ok(lines)
     }
 
