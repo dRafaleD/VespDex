@@ -294,13 +294,17 @@ pub(crate) fn render_text_summary(base: &Report, other: &Report) -> String {
         Identity::Unknown => "unknown",
     };
     format!(
-        "VespDex Comparison\nbase={} events={} unattributed={}\nother={} events={} unattributed={} (delta={:+})\nsample_identity={identity_label}\nprocesses: base={} other={} delta={:+}\nNeutral telemetry comparison; provides no malware verdict.\n",
+        "VespDex Comparison\nbase={} events={} unattributed={} missing_start={} unseen_parent={}\nother={} events={} unattributed={} missing_start={} unseen_parent={} (delta={:+})\nsample_identity={identity_label}\nprocesses: base={} other={} delta={:+}\nNeutral telemetry comparison; provides no malware verdict.\n",
         base.case_id,
         sum.total_events.base,
         sum.unattributed_events.base,
+        sum.processes_without_start.base,
+        sum.processes_with_unseen_parent.base,
         other.case_id,
         sum.total_events.other,
         sum.unattributed_events.other,
+        sum.processes_without_start.other,
+        sum.processes_with_unseen_parent.other,
         sum.total_events.delta,
         sum.processes.base,
         sum.processes.other,
@@ -317,6 +321,10 @@ mod tests {
         let report = crate::demo_report().unwrap();
         let md = render_markdown(&report, &report);
         assert!(md.contains("# VespDex Telemetry Comparison"));
+        assert!(md.contains("processes_without_start"));
         assert!(md.contains("Neutral telemetry comparison; provides no malware verdict."));
+        let txt = render_text_summary(&report, &report);
+        assert!(txt.contains("missing_start="));
+        assert!(txt.contains("unseen_parent="));
     }
 }
