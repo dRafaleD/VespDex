@@ -755,3 +755,48 @@ fn converts_sysmon_xml_extended_events_5_7_17_18_and_renders_tree_dot() {
         String::from_utf8_lossy(&validate_run.stderr)
     );
 }
+
+#[test]
+fn process_subtree_filter_includes_descendant_events() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let direct = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(examples.join("capture.json"))
+        .args([
+            "--process",
+            "11111111-1111-1111-1111-111111111111",
+            "--format",
+            "jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(direct.status.success());
+    let direct_lines: Vec<&str> = std::str::from_utf8(&direct.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(direct_lines.len(), 1);
+
+    let subtree = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(examples.join("capture.json"))
+        .args([
+            "--process",
+            "11111111-1111-1111-1111-111111111111",
+            "--subtree",
+            "--format",
+            "jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        subtree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&subtree.stderr)
+    );
+    let subtree_lines: Vec<&str> = std::str::from_utf8(&subtree.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(subtree_lines.len(), 4);
+    assert!(subtree_lines.iter().any(|l| l.contains("demo-worker.exe")));
+    assert!(subtree_lines.iter().any(|l| l.contains("example.org")));
+}

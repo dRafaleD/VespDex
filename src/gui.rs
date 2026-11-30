@@ -79,6 +79,7 @@ struct Workspace {
 struct Timeline {
     kind: Option<EventKind>,
     process: Option<String>,
+    subtree: bool,
     query: String,
     from_seconds: String,
     to_seconds: String,
@@ -93,6 +94,7 @@ struct Timeline {
 impl Timeline {
     fn focus_process(&mut self, guid: &str) {
         self.process = Some(guid.to_owned());
+        self.subtree = false;
         self.kind = None;
         self.query.clear();
         self.from_seconds.clear();
@@ -1732,11 +1734,15 @@ fn timeline(
                 .unwrap_or(guid);
             ui.label(RichText::new(name).monospace())
                 .on_hover_text(guid);
+            reset_scroll |= ui
+                .checkbox(&mut timeline.subtree, lang.text("Alt ağaç", "Subtree"))
+                .changed();
             if ui
                 .small_button(lang.text("Süreç filtresini kaldır", "Clear process filter"))
                 .clicked()
             {
                 timeline.process = None;
+                timeline.subtree = false;
                 reset_scroll = true;
             }
         }
@@ -2192,6 +2198,11 @@ fn visible_timeline_events<'a>(
     range: &ElapsedRange,
 ) -> Vec<(usize, &'a crate::Event)> {
     let query = timeline.query.trim().to_lowercase();
+    let subtree = timeline
+        .process
+        .as_deref()
+        .filter(|_| timeline.subtree)
+        .map(|guid| crate::collect_process_subtree(report, guid));
     let mut events = report
         .events
         .iter()
@@ -2199,7 +2210,7 @@ fn visible_timeline_events<'a>(
         .filter(|(index, event)| {
             (!timeline.only_marked || timeline.marked.contains(index))
                 && range.contains(event.elapsed.as_seconds_f64())
-                && timeline_matches(event, report, timeline, &query)
+                && timeline_matches_in_scope(event, report, timeline, &query, subtree.as_ref())
         })
         .collect::<Vec<_>>();
     if timeline.newest_first {
@@ -2216,17 +2227,37 @@ fn process_image<'a>(report: &'a Report, guid: &str) -> Option<&'a str> {
     report.processes.get(guid)?.image.as_deref()
 }
 
+#[cfg(test)]
 fn timeline_matches(
     event: &crate::Event,
     report: &Report,
     timeline: &Timeline,
     query: &str,
 ) -> bool {
+    let subtree = timeline
+        .process
+        .as_deref()
+        .filter(|_| timeline.subtree)
+        .map(|guid| crate::collect_process_subtree(report, guid));
+    timeline_matches_in_scope(event, report, timeline, query, subtree.as_ref())
+}
+
+fn timeline_matches_in_scope(
+    event: &crate::Event,
+    report: &Report,
+    timeline: &Timeline,
+    query: &str,
+    subtree: Option<&HashSet<String>>,
+) -> bool {
     timeline.kind.is_none_or(|kind| kind == event.kind)
-        && timeline
-            .process
-            .as_ref()
-            .is_none_or(|guid| event.process_guid.as_ref() == Some(guid))
+        && match (subtree, timeline.process.as_ref()) {
+            (Some(tree), _) => event
+                .process_guid
+                .as_deref()
+                .is_some_and(|guid| tree.contains(guid)),
+            (None, Some(guid)) => event.process_guid.as_ref() == Some(guid),
+            (None, None) => true,
+        }
         && (query.is_empty()
             || event.detail.to_lowercase().contains(query)
             || event.process_guid.as_ref().is_some_and(|guid| {
@@ -2629,6 +2660,8 @@ mod tests {
         view.kind = None;
         view.process = Some("11111111-1111-1111-1111-111111111111".into());
         assert!(!timeline_matches(dns, &report, &view, "example.org"));
+        view.subtree = true;
+        assert!(timeline_matches(dns, &report, &view, "example.org"));
     }
 
     #[test]

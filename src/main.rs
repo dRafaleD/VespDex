@@ -77,6 +77,9 @@ struct Args {
     /// Filter events by process GUID when exporting non-JSON formats
     #[arg(long = "process", value_name = "GUID", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
     process: Option<String>,
+    /// Expand --process filtering to include all descendant child processes
+    #[arg(long, requires = "process", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
+    subtree: bool,
     /// Keep events at or after this RFC3339 timestamp in non-JSON exports
     #[arg(long, value_name = "RFC3339", conflicts_with_all = ["gui", "validate", "compare", "list_processes"])]
     since: Option<String>,
@@ -495,6 +498,30 @@ fn save_report_bytes(bytes: &[u8], destination: &Path) -> Result<()> {
         .map_err(|failure| failure.error)
         .with_context(|| format!("could not save a new report at {}", destination.display()))?;
     Ok(())
+}
+
+pub(crate) fn collect_process_subtree(report: &Report, root_guid: &str) -> HashSet<String> {
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (guid, summary) in &report.processes {
+        if let Some(parent) = summary.parent_process_guid.as_deref() {
+            children.entry(parent).or_default().push(guid.as_str());
+        }
+    }
+    let mut included = HashSet::new();
+    let mut stack = vec![root_guid];
+    while let Some(curr) = stack.pop() {
+        if !included.insert(curr.to_owned()) {
+            continue;
+        }
+        if let Some(kids) = children.get(curr) {
+            for &kid in kids {
+                if !included.contains(kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    included
 }
 
 fn render_summary(report: &Report, events: &[&Event], filtered: bool, markdown: bool) -> String {
@@ -1083,14 +1110,21 @@ fn main() -> Result<()> {
         || since_filter.is_some()
         || until_filter.is_some()
         || search_filter.is_some();
+    let process_subtree = process_filter
+        .as_deref()
+        .filter(|_| args.subtree)
+        .map(|guid| collect_process_subtree(&report, guid));
     let matching_events: Vec<&Event> = report
         .events
         .iter()
         .filter(|event| kind_filter.is_none_or(|kind| event.kind == kind))
-        .filter(|event| {
-            process_filter
-                .as_ref()
-                .is_none_or(|guid| event.process_guid.as_ref() == Some(guid))
+        .filter(|event| match (&process_subtree, &process_filter) {
+            (Some(tree), _) => event
+                .process_guid
+                .as_deref()
+                .is_some_and(|guid| tree.contains(guid)),
+            (None, Some(guid)) => event.process_guid.as_ref() == Some(guid),
+            (None, None) => true,
         })
         .filter(|event| {
             if since_filter.is_none() && until_filter.is_none() {

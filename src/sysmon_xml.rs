@@ -417,6 +417,24 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
             }
             ("process-start", detail)
         }
+        9 => {
+            let device = event
+                .fields
+                .get("Device")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            if device.is_empty() {
+                ("file-write", String::new())
+            } else {
+                let guid = event.process_guid.as_deref().unwrap_or("-");
+                (
+                    "file-write",
+                    format!("raw-access-read: {device} guid={guid}"),
+                )
+            }
+        }
         10 => {
             let target = event
                 .fields
@@ -467,6 +485,26 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 }
                 ("file-write", detail)
             }
+        }
+        16 => {
+            let state = event
+                .fields
+                .get("State")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Changed");
+            let mut detail = format!("sysmon-config: state={state}");
+            if let Some(ver) = event
+                .fields
+                .get("SchemaVersion")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" schema={ver}"));
+            }
+            ("registry-write", detail)
         }
         17 | 18 => {
             let pipe = event
@@ -571,6 +609,34 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 format!("process-tampering: {kind_tamper} {image} guid={guid}"),
             )
         }
+        27..=29 => {
+            let target = event
+                .fields
+                .get("TargetFilename")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() {
+                ("file-write", String::new())
+            } else {
+                let tag = match event.id {
+                    27 => "file-block-exec",
+                    28 => "file-block-shred",
+                    _ => "file-exec-detected",
+                };
+                let mut detail = format!("{tag}: {target}");
+                if let Some(hashes) = event
+                    .fields
+                    .get("Hashes")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" hashes={hashes}"));
+                }
+                ("file-write", detail)
+            }
+        }
         _ => return Ok(None),
     };
     let single_line = raw.1.replace(['\r', '\n', '\t'], " ").trim().to_owned();
@@ -622,7 +688,7 @@ fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
     }
     ensure!(
         !events.is_empty(),
-        "no supported Sysmon events (Event ID 1, 2, 3, 5, 6, 7, 8, 10, 11, 12-14, 15, 17-26) found in XML"
+        "no supported Sysmon events (Event ID 1, 2, 3, 5-16, 17-29) found in XML"
     );
     Ok(events)
 }
@@ -647,31 +713,7 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
     let Ok(id) = id_raw.trim().parse::<u16>() else {
         return Ok(None);
     };
-    if !matches!(
-        id,
-        1 | 2
-            | 3
-            | 5
-            | 6
-            | 7
-            | 8
-            | 10
-            | 11
-            | 12
-            | 13
-            | 14
-            | 15
-            | 17
-            | 18
-            | 19
-            | 20
-            | 21
-            | 22
-            | 23
-            | 24
-            | 25
-            | 26
-    ) {
+    if !matches!(id, 1..=3 | 5..=29) {
         return Ok(None);
     }
 
@@ -719,7 +761,7 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
             Ok(g) => Some(g),
             Err(_) => return Ok(None),
         },
-        None if matches!(id, 6 | 19 | 20 | 21) => None,
+        None if matches!(id, 6 | 16 | 19..=21) => None,
         None => return Ok(None),
     };
     let parent_process_guid = fields
@@ -1246,6 +1288,79 @@ mod tests {
         assert_eq!(
             evs[3]["processGuid"],
             "eeee1111-1111-1111-1111-111111111111"
+        );
+    }
+
+    #[test]
+    fn converts_sysmon_event_ids_9_16_27_28_29() {
+        let xml = r#"<Events>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-30T13:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{ffff1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Temp\accessor.exe</Data>
+      <Data Name="Hashes">SHA256=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>9</EventID><TimeCreated SystemTime="2026-11-30T13:00:01Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{ffff1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Device">\Device\HarddiskVolume3</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>16</EventID><TimeCreated SystemTime="2026-11-30T13:00:02Z"/></System>
+    <EventData>
+      <Data Name="State">Stopped</Data>
+      <Data Name="SchemaVersion">4.90</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>27</EventID><TimeCreated SystemTime="2026-11-30T13:00:03Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{ffff1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetFilename">C:\Temp\blocked.exe</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>29</EventID><TimeCreated SystemTime="2026-11-30T13:00:04Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{ffff1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetFilename">C:\Temp\detected.exe</Data>
+      <Data Name="Hashes">SHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</Data>
+    </EventData>
+  </Event>
+</Events>"#;
+        let json =
+            convert_xml_to_capture_json(xml, "ffff1111-1111-1111-1111-111111111111", "sysmon-ext2")
+                .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let evs = val["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 5);
+        assert!(
+            evs[1]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("raw-access-read:")
+        );
+        assert!(
+            evs[2]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("sysmon-config: state=Stopped")
+        );
+        assert!(
+            evs[3]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("file-block-exec:")
+        );
+        assert!(
+            evs[4]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("file-exec-detected:")
         );
     }
 }
