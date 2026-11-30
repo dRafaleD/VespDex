@@ -326,7 +326,7 @@ impl Workspace {
                     "Telemetri kayıtları ve raporlar",
                     "Telemetry captures and reports",
                 ),
-                &["json", "evtx"],
+                &["json", "evtx", "xml"],
             )
             .pick_file()
         {
@@ -339,9 +339,22 @@ impl Workspace {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("evtx"));
+        let xml = crate::is_xml_path(&path);
         self.start_job(ctx, path, move |path, cancelled| {
             if evtx {
                 sysmon::list(path, cancelled).map(Loaded::Processes)
+            } else if xml {
+                let raw = crate::sysmon_xml::read_xml_file(path)?;
+                let processes = crate::sysmon_xml::list_processes(&raw)?
+                    .into_iter()
+                    .map(|p| sysmon::Candidate {
+                        guid: p.guid,
+                        image: p.image,
+                        sha256: p.sha256,
+                        timestamp: p.timestamp,
+                    })
+                    .collect();
+                Ok(Loaded::Processes(processes))
             } else {
                 read_recording(path)
                     .and_then(analyze)
@@ -949,10 +962,20 @@ impl Workspace {
             });
         if let (Some((guid, expected_hash)), Some(path)) = (selected, self.candidate_path.clone()) {
             self.start_job(ctx, path, move |path, cancelled| {
-                let report = sysmon::convert(path, &guid, cancelled)?;
+                let report = if crate::is_xml_path(path) {
+                    let raw = crate::sysmon_xml::read_xml_file(path)?;
+                    let converted = crate::sysmon_xml::convert_xml_to_capture_json(
+                        &raw,
+                        &guid,
+                        &format!("case-{guid}"),
+                    )?;
+                    crate::read_recording_bytes(converted.as_bytes()).and_then(analyze)?
+                } else {
+                    sysmon::convert(path, &guid, cancelled)?
+                };
                 anyhow::ensure!(
                     report.sample_sha256 == expected_hash,
-                    "selected process no longer matches the EVTX process list"
+                    "selected process no longer matches the process list"
                 );
                 Ok(Loaded::Report(Box::new(report)))
             });
@@ -1081,6 +1104,8 @@ impl Workspace {
         let lang = self.language;
         let palette = self.theme.palette();
         let mut export = false;
+        let mut export_tree = false;
+        let mut export_dot = false;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(lang.text("Davranış özeti", "Behavior overview"))
@@ -1095,8 +1120,65 @@ impl Workspace {
                     )
                     .on_hover_text("Ctrl+S")
                     .clicked();
+                export_dot = ui
+                    .button(RichText::new("DOT").color(palette.muted))
+                    .on_hover_text(lang.text(
+                        "Süreç grafiğini Graphviz DOT (.dot) olarak kaydet",
+                        "Save process graph as Graphviz DOT (.dot)",
+                    ))
+                    .clicked();
+                export_tree = ui
+                    .button(RichText::new(lang.text("Ağaç", "Tree")).color(palette.muted))
+                    .on_hover_text(lang.text(
+                        "ASCII süreç ağacını (.txt) olarak kaydet",
+                        "Save ASCII process tree (.txt)",
+                    ))
+                    .clicked();
             });
         });
+        if (export_tree || export_dot)
+            && let Some(report) = &self.report
+        {
+            let refs: Vec<_> = report.events.iter().collect();
+            let (default_name, filter_label, ext, body) = if export_dot {
+                (
+                    "vespdex-graph.dot",
+                    "Graphviz DOT",
+                    "dot",
+                    crate::render_dot(report, &refs, false),
+                )
+            } else {
+                (
+                    "vespdex-tree.txt",
+                    "Text",
+                    "txt",
+                    crate::render_tree(report, &refs, false),
+                )
+            };
+            if let Some(dest) = rfd::FileDialog::new()
+                .add_filter(filter_label, &[ext])
+                .set_file_name(default_name)
+                .save_file()
+            {
+                self.message = Some(match crate::save_report_bytes(body.as_bytes(), &dest) {
+                    Ok(()) => (
+                        false,
+                        format!(
+                            "{}: {}",
+                            lang.text("Dışa aktarıldı", "Exported"),
+                            dest.display()
+                        ),
+                    ),
+                    Err(error) => (
+                        true,
+                        format!(
+                            "{}: {error:#}",
+                            lang.text("Dışa aktarılamadı", "Could not export")
+                        ),
+                    ),
+                });
+            }
+        }
         ui.add_space(14.0);
         if let Some(report) = &self.report {
             ui.columns(3, |columns| {

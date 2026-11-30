@@ -653,3 +653,105 @@ fn supports_stdin_tree_dot_window_search_and_sysmon_xml() {
     assert_eq!(report["sampleSha256"], "c".repeat(64));
     assert_eq!(report["counts"]["dns-query"], 1);
 }
+
+#[test]
+fn converts_sysmon_xml_extended_events_5_7_17_18_and_renders_tree_dot() {
+    let workspace = tempfile::tempdir().unwrap();
+    let xml_path = workspace.path().join("extended.xml");
+    fs::write(
+        &xml_path,
+        r#"<Events>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-30T10:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddddddd-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Sample\loader.exe</Data>
+      <Data Name="Hashes">SHA256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>7</EventID><TimeCreated SystemTime="2026-11-30T10:00:01Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddddddd-1111-1111-1111-111111111111}</Data>
+      <Data Name="ImageLoaded">C:\Users\Public\inject.dll</Data>
+      <Data Name="Signed">false</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>18</EventID><TimeCreated SystemTime="2026-11-30T10:00:02Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddddddd-1111-1111-1111-111111111111}</Data>
+      <Data Name="PipeName">\evil_c2_pipe</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>5</EventID><TimeCreated SystemTime="2026-11-30T10:00:03Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddddddd-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Sample\loader.exe</Data>
+      <Data Name="ProcessId">7777</Data>
+    </EventData>
+  </Event>
+</Events>"#,
+    )
+    .unwrap();
+
+    let tree_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&xml_path)
+        .args([
+            "--process-guid",
+            "dddddddd-1111-1111-1111-111111111111",
+            "--case-id",
+            "xml-ext-tree",
+            "--format",
+            "tree",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tree_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree_run.stderr)
+    );
+    let tree = String::from_utf8_lossy(&tree_run.stdout);
+    assert!(tree.contains("events=4"));
+    assert!(tree.contains(r"C:\Sample\loader.exe"));
+
+    let dot_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&xml_path)
+        .args([
+            "--process-guid",
+            "dddddddd-1111-1111-1111-111111111111",
+            "--format",
+            "dot",
+        ])
+        .output()
+        .unwrap();
+    assert!(dot_run.status.success());
+    let dot = String::from_utf8_lossy(&dot_run.stdout);
+    assert!(dot.contains("digraph vespdex {"));
+
+    let out_report = workspace.path().join("behavior.json");
+    let json_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&xml_path)
+        .args([
+            "--process-guid",
+            "dddddddd-1111-1111-1111-111111111111",
+            "--output",
+        ])
+        .arg(&out_report)
+        .output()
+        .unwrap();
+    assert!(json_run.status.success());
+
+    let validate_run = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&out_report)
+        .arg("--validate")
+        .output()
+        .unwrap();
+    assert!(
+        validate_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validate_run.stderr)
+    );
+}

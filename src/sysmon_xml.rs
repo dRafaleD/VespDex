@@ -151,13 +151,18 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
             "timestamp": event.timestamp,
             "kind": kind,
             "detail": detail,
-            "processGuid": event.process_guid,
         });
-        if event.id == 1
-            && let Some(parent) = &event.parent_process_guid
-            && let Some(map) = entry.as_object_mut()
-        {
-            map.insert("parentProcessGuid".to_owned(), json!(parent));
+        if let Some(map) = entry.as_object_mut() {
+            // VespDex allows at most one `process-start` event per `processGuid`,
+            // so ProcessTerminate (5) and ImageLoaded (7) record the GUID in detail instead.
+            if !matches!(event.id, 5 | 7) {
+                map.insert("processGuid".to_owned(), json!(event.process_guid));
+            }
+            if event.id == 1
+                && let Some(parent) = &event.parent_process_guid
+            {
+                map.insert("parentProcessGuid".to_owned(), json!(parent));
+            }
         }
         timeline.push(entry);
     }
@@ -239,13 +244,78 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 .cloned()
                 .unwrap_or_default(),
         ),
+        5 => {
+            let image = event
+                .fields
+                .get("Image")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let mut detail = format!("process-stop: {image} guid={}", event.process_guid);
+            if let Some(pid) = event
+                .fields
+                .get("ProcessId")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" pid={pid}"));
+            }
+            ("process-start", detail)
+        }
+        7 => {
+            let img = event
+                .fields
+                .get("ImageLoaded")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if img.is_empty() {
+                ("process-start", String::new())
+            } else {
+                let mut detail = format!("image-load: {img} guid={}", event.process_guid);
+                if let Some(signed) = event
+                    .fields
+                    .get("Signed")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" signed={signed}"));
+                }
+                ("process-start", detail)
+            }
+        }
+        17 | 18 => {
+            let pipe = event
+                .fields
+                .get("PipeName")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if pipe.is_empty() {
+                ("file-write", String::new())
+            } else {
+                ("file-write", format!("named-pipe: {pipe}"))
+            }
+        }
         22 => (
             "dns-query",
             event.fields.get("QueryName").cloned().unwrap_or_default(),
         ),
         _ => return Ok(None),
     };
-    let trimmed = raw.1.trim().to_owned();
+    let single_line = raw.1.replace(['\r', '\n', '\t'], " ").trim().to_owned();
+    let trimmed = if single_line.len() > MAX_DETAIL {
+        let mut end = MAX_DETAIL;
+        while !single_line.is_char_boundary(end) {
+            end -= 1;
+        }
+        single_line[..end].trim_end().to_owned()
+    } else {
+        single_line
+    };
     ensure!(
         !trimmed.is_empty()
             && trimmed.len() <= MAX_DETAIL
@@ -285,7 +355,7 @@ fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
     }
     ensure!(
         !events.is_empty(),
-        "no supported Sysmon events (Event ID 1, 3, 11, 12-14, 22) found in XML"
+        "no supported Sysmon events (Event ID 1, 3, 5, 7, 11, 12-14, 17-18, 22) found in XML"
     );
     Ok(events)
 }
@@ -310,7 +380,7 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
     let Ok(id) = id_raw.trim().parse::<u16>() else {
         return Ok(None);
     };
-    if !matches!(id, 1 | 3 | 11 | 12 | 13 | 14 | 22) {
+    if !matches!(id, 1 | 3 | 5 | 7 | 11 | 12 | 13 | 14 | 17 | 18 | 22) {
         return Ok(None);
     }
 
@@ -599,5 +669,67 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn converts_sysmon_event_ids_5_7_17_18_into_valid_v1_capture() {
+        let xml = r#"<Events>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-30T10:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{aaaa1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Temp\stager.exe</Data>
+      <Data Name="Hashes">SHA256=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>7</EventID><TimeCreated SystemTime="2026-11-30T10:00:01Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{aaaa1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="ImageLoaded">C:\Users\Public\payload.dll</Data>
+      <Data Name="Signed">false</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>17</EventID><TimeCreated SystemTime="2026-11-30T10:00:02Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{aaaa1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="PipeName">\vespdex_pipe</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>5</EventID><TimeCreated SystemTime="2026-11-30T10:00:03Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{aaaa1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Temp\stager.exe</Data>
+      <Data Name="ProcessId">4242</Data>
+    </EventData>
+  </Event>
+</Events>"#;
+        let json = convert_xml_to_capture_json(
+            xml,
+            "aaaa1111-1111-1111-1111-111111111111",
+            "sysmon-ext-case",
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let evs = val["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 4);
+        assert!(
+            evs[1]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("image-load:")
+        );
+        assert!(evs[1].get("processGuid").is_none());
+        assert_eq!(evs[2]["kind"], "file-write");
+        assert_eq!(evs[2]["detail"], r"named-pipe: \vespdex_pipe");
+        assert_eq!(
+            evs[2]["processGuid"],
+            "aaaa1111-1111-1111-1111-111111111111"
+        );
+        assert!(evs[3]["detail"].as_str().unwrap().contains("process-stop:"));
+        assert!(evs[3]["detail"].as_str().unwrap().contains("pid=4242"));
+        assert!(evs[3].get("processGuid").is_none());
     }
 }
