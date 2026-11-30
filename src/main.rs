@@ -693,6 +693,27 @@ fn render_summary(report: &Report, events: &[&Event], filtered: bool, markdown: 
         for (kind, count) in &report.coverage.observed_kind_counts {
             let _ = writeln!(out, "| `{kind}` | {count} |");
         }
+        if !report.processes.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n## Observed Processes ({})\n",
+                report.processes.len()
+            );
+            let _ = writeln!(
+                out,
+                "| GUID | Image | Parent GUID | Events |\n| --- | --- | --- | ---: |"
+            );
+            for (guid, proc) in &report.processes {
+                let total: usize = proc.counts.values().sum();
+                let image = proc.image.as_deref().unwrap_or("-");
+                let parent = proc.parent_process_guid.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "| `{guid}` | `{}` | `{parent}` | {total} |",
+                    image.replace('`', "'")
+                );
+            }
+        }
         if !events.is_empty() {
             let _ = writeln!(out, "\n## Events ({})\n", events.len());
             for event in events.iter().take(100) {
