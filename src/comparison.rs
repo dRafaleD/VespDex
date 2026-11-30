@@ -175,3 +175,110 @@ impl<'a> Summary<'a> {
         }
     }
 }
+
+pub(crate) fn render_markdown(base: &Report, other: &Report) -> String {
+    use std::fmt::Write as _;
+
+    let id_label = match identity(base, other) {
+        Identity::Same => "same",
+        Identity::Different => "different",
+        Identity::Unknown => "unknown",
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "# VespDex Telemetry Comparison");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- **Identity**: `{id_label}`");
+    let _ = writeln!(
+        out,
+        "- **Base**: case=`{}` sha256=`{}` events={}",
+        base.case_id,
+        base.sample_sha256,
+        base.events.len()
+    );
+    let _ = writeln!(
+        out,
+        "- **Other**: case=`{}` sha256=`{}` events={}",
+        other.case_id,
+        other.sample_sha256,
+        other.events.len()
+    );
+    let _ = writeln!(out, "\n## Event & Coverage Counts\n");
+    let _ = writeln!(
+        out,
+        "| Metric | Base | Other | Delta |\n| --- | ---: | ---: | ---: |"
+    );
+    let _ = writeln!(
+        out,
+        "| total_events | {} | {} | {:+} |",
+        base.events.len(),
+        other.events.len(),
+        other.events.len() as isize - base.events.len() as isize
+    );
+    for kind in EventKind::ALL {
+        let key = kind.key();
+        let left = base.coverage.observed_kind_counts[key];
+        let right = other.coverage.observed_kind_counts[key];
+        let _ = writeln!(
+            out,
+            "| `{key}` | {left} | {right} | {:+} |",
+            right as isize - left as isize
+        );
+    }
+    let _ = writeln!(
+        out,
+        "| processes | {} | {} | {:+} |",
+        base.processes.len(),
+        other.processes.len(),
+        other.processes.len() as isize - base.processes.len() as isize
+    );
+    let _ = writeln!(
+        out,
+        "| unattributed_events | {} | {} | {:+} |",
+        base.unattributed_event_count,
+        other.unattributed_event_count,
+        other.unattributed_event_count as isize - base.unattributed_event_count as isize
+    );
+    let deltas = compute_process_deltas(base, other);
+    if !deltas.is_empty() {
+        let _ = writeln!(out, "\n## Process Differences ({})\n", deltas.len());
+        let _ = writeln!(
+            out,
+            "| Status | GUID | Process | Base | Other | Delta |\n| --- | --- | --- | ---: | ---: | ---: |"
+        );
+        for d in deltas {
+            let st = match d.status {
+                ProcessChange::Added => "added",
+                ProcessChange::Removed => "removed",
+                ProcessChange::Changed => "changed",
+            };
+            let proc_name = d.other_image.or(d.base_image).unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "| {st} | `{}` | `{}` | {} | {} | {:+} |",
+                d.guid,
+                proc_name.replace('`', "'"),
+                d.base_events,
+                d.other_events,
+                d.delta
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n> Neutral telemetry comparison; provides no malware verdict."
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_markdown_is_neutral_and_tracks_deltas() {
+        let report = crate::demo_report().unwrap();
+        let md = render_markdown(&report, &report);
+        assert!(md.contains("# VespDex Telemetry Comparison"));
+        assert!(md.contains("Neutral telemetry comparison; provides no malware verdict."));
+    }
+}

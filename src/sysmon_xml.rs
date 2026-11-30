@@ -154,8 +154,9 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
         });
         if let Some(map) = entry.as_object_mut() {
             // VespDex allows at most one `process-start` event per `processGuid`,
-            // so ProcessTerminate (5) and ImageLoaded (7) record the GUID in detail instead.
-            if !matches!(event.id, 5 | 7) {
+            // so ProcessTerminate (5), ImageLoaded (7), CreateRemoteThread (8),
+            // and ProcessAccess (10) record the GUID in detail instead.
+            if !matches!(event.id, 5 | 7 | 8 | 10) {
                 map.insert("processGuid".to_owned(), json!(event.process_guid));
             }
             if event.id == 1
@@ -193,10 +194,29 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
 
 fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'static str, String)>> {
     let raw = match event.id {
-        1 => (
-            "process-start",
-            event.fields.get("Image").cloned().unwrap_or_default(),
-        ),
+        1 => {
+            let image = event.fields.get("Image").cloned().unwrap_or_default();
+            let mut detail = image;
+            if let Some(cmd) = event
+                .fields
+                .get("CommandLine")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != detail.trim())
+            {
+                detail.push_str(&format!(" | cmd={cmd}"));
+            }
+            if let Some(rule) = event
+                .fields
+                .get("RuleName")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "-")
+            {
+                detail.push_str(&format!(" [rule={rule}]"));
+            }
+            ("process-start", detail)
+        }
         3 => {
             let ip = event
                 .fields
@@ -287,6 +307,92 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 ("process-start", detail)
             }
         }
+        8 => {
+            let target = event
+                .fields
+                .get("TargetImage")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let mut detail = format!("remote-thread: src={} target={target}", event.process_guid);
+            if let Some(tguid) = event
+                .fields
+                .get("TargetProcessGuid")
+                .and_then(|raw| normalize_guid(raw).ok())
+            {
+                detail.push_str(&format!(" tgt_guid={tguid}"));
+            }
+            if let Some(addr) = event
+                .fields
+                .get("StartAddress")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" addr={addr}"));
+            }
+            if let Some(start_fn) = event
+                .fields
+                .get("StartFunction")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" fn={start_fn}"));
+            }
+            ("process-start", detail)
+        }
+        10 => {
+            let target = event
+                .fields
+                .get("TargetImage")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let mut detail = format!("process-access: src={} target={target}", event.process_guid);
+            if let Some(access) = event
+                .fields
+                .get("GrantedAccess")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detail.push_str(&format!(" access={access}"));
+            }
+            if let Some(tguid) = event
+                .fields
+                .get("TargetProcessGuid")
+                .and_then(|raw| normalize_guid(raw).ok())
+            {
+                detail.push_str(&format!(" tgt_guid={tguid}"));
+            }
+            ("process-start", detail)
+        }
+        15 => {
+            let target = event
+                .fields
+                .get("TargetFilename")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() {
+                ("file-write", String::new())
+            } else {
+                let mut detail = format!("ads-stream: {target}");
+                if let Some(rule) = event
+                    .fields
+                    .get("RuleName")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "-")
+                {
+                    detail.push_str(&format!(" [rule={rule}]"));
+                }
+                ("file-write", detail)
+            }
+        }
         17 | 18 => {
             let pipe = event
                 .fields
@@ -355,7 +461,7 @@ fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
     }
     ensure!(
         !events.is_empty(),
-        "no supported Sysmon events (Event ID 1, 3, 5, 7, 11, 12-14, 17-18, 22) found in XML"
+        "no supported Sysmon events (Event ID 1, 3, 5, 7, 8, 10, 11, 12-14, 15, 17-18, 22) found in XML"
     );
     Ok(events)
 }
@@ -380,7 +486,10 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
     let Ok(id) = id_raw.trim().parse::<u16>() else {
         return Ok(None);
     };
-    if !matches!(id, 1 | 3 | 5 | 7 | 11 | 12 | 13 | 14 | 17 | 18 | 22) {
+    if !matches!(
+        id,
+        1 | 3 | 5 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 22
+    ) {
         return Ok(None);
     }
 
@@ -419,7 +528,11 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
         pos = open_end + 1 + close_rel + "</Data>".len();
     }
 
-    let Some(raw_guid) = fields.get("ProcessGuid").map(String::as_str) else {
+    let Some(raw_guid) = fields
+        .get("ProcessGuid")
+        .or_else(|| fields.get("SourceProcessGuid"))
+        .map(String::as_str)
+    else {
         return Ok(None);
     };
     let Ok(process_guid) = normalize_guid(raw_guid) else {
@@ -731,5 +844,84 @@ mod tests {
         assert!(evs[3]["detail"].as_str().unwrap().contains("process-stop:"));
         assert!(evs[3]["detail"].as_str().unwrap().contains("pid=4242"));
         assert!(evs[3].get("processGuid").is_none());
+    }
+
+    #[test]
+    fn converts_sysmon_event_ids_1_cmd_and_8_10_15() {
+        let xml = r#"<Events>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-30T11:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{cccc1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Data>
+      <Data Name="CommandLine">powershell.exe -nop -w hidden</Data>
+      <Data Name="RuleName">T1059.001</Data>
+      <Data Name="Hashes">SHA256=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>8</EventID><TimeCreated SystemTime="2026-11-30T11:00:01Z"/></System>
+    <EventData>
+      <Data Name="SourceProcessGuid">{cccc1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetProcessGuid">{dddd2222-2222-2222-2222-222222222222}</Data>
+      <Data Name="TargetImage">C:\Windows\System32\svchost.exe</Data>
+      <Data Name="StartAddress">0x00007FF600001000</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>10</EventID><TimeCreated SystemTime="2026-11-30T11:00:02Z"/></System>
+    <EventData>
+      <Data Name="SourceProcessGuid">{cccc1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetProcessGuid">{eeee3333-3333-3333-3333-333333333333}</Data>
+      <Data Name="TargetImage">C:\Windows\System32\lsass.exe</Data>
+      <Data Name="GrantedAccess">0x1010</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>15</EventID><TimeCreated SystemTime="2026-11-30T11:00:03Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{cccc1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetFilename">C:\Users\Public\doc.bin:Zone.Identifier</Data>
+      <Data Name="RuleName">ADS</Data>
+    </EventData>
+  </Event>
+</Events>"#;
+        let json = convert_xml_to_capture_json(
+            xml,
+            "cccc1111-1111-1111-1111-111111111111",
+            "sysmon-adv-case",
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let evs = val["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 4);
+        assert!(
+            evs[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cmd=powershell.exe -nop -w hidden")
+        );
+        assert!(
+            evs[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("[rule=T1059.001]")
+        );
+        assert!(
+            evs[1]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("remote-thread:")
+        );
+        assert!(evs[1].get("processGuid").is_none());
+        assert!(
+            evs[2]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("process-access:")
+        );
+        assert!(evs[2].get("processGuid").is_none());
+        assert_eq!(evs[3]["kind"], "file-write");
+        assert!(evs[3]["detail"].as_str().unwrap().contains("ads-stream:"));
     }
 }

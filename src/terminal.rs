@@ -143,6 +143,10 @@ impl Workspace {
                             "    dot [file]      Show or save the process graph in Graphviz DOT",
                         ),
                         self.text(
+                            "    stats            Faktüel olay ve süreç istatistiklerini göster",
+                            "    stats           Show factual event and process statistics",
+                        ),
+                        self.text(
                             "    window <ilk> [son] RFC3339 zaman aralığındaki olayları süz",
                             "    window <since> [until] Filter events in an RFC3339 window",
                         ),
@@ -265,6 +269,10 @@ impl Workspace {
                 if !arg.is_empty() {
                     self.status = Some(self.text("DOT kaydedildi", "DOT saved").into());
                 }
+            }
+            "stats" => {
+                ensure!(arg.is_empty(), "stats");
+                self.body = Some(self.stats_view()?);
             }
             "window" => self.body = Some(self.window_view(arg)?),
             "compare" => self.body = Some(self.compare_with(arg)?),
@@ -579,6 +587,13 @@ impl Workspace {
             self.text("eşleşen olay", "matching events")
         );
         Ok(lines)
+    }
+
+    fn stats_view(&self) -> Result<Vec<String>> {
+        let report = self.report.as_ref().context("open <file> → analyze")?;
+        let refs: Vec<&_> = report.events.iter().collect();
+        let text = crate::render_stats(report, &refs, false);
+        Ok(text.lines().map(|line| format!("    {line}")).collect())
     }
 
     fn validate_selected(&self) -> Result<Vec<String>> {

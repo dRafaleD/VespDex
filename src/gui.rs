@@ -864,6 +864,24 @@ impl Workspace {
             {
                 self.pick_comparison(ctx);
             }
+            let mut export_json = false;
+            let mut export_md = false;
+            if let Some(comparison) = &self.comparison {
+                let has_base = self.report.is_some();
+                export_json = ui
+                    .add_enabled(
+                        available && has_base,
+                        egui::Button::new(lang.text("Farkı JSON kaydet", "Export JSON diff")),
+                    )
+                    .clicked();
+                export_md = ui
+                    .add_enabled(
+                        available && has_base,
+                        egui::Button::new(lang.text("Farkı MD kaydet", "Export Markdown diff")),
+                    )
+                    .clicked();
+                let _ = comparison;
+            }
             if self.comparison.is_some()
                 && ui
                     .add_enabled(
@@ -876,6 +894,52 @@ impl Workspace {
             {
                 self.comparison = None;
                 self.message = None;
+            }
+            if (export_json || export_md)
+                && let (Some(base), Some(comparison)) = (&self.report, &self.comparison)
+            {
+                let (default_name, filter_label, ext, body) = if export_json {
+                    let summary = crate::comparison::Summary::new(base, &comparison.report);
+                    (
+                        "vespdex-comparison.json",
+                        "JSON",
+                        "json",
+                        serde_json::to_string_pretty(&summary)
+                            .map(|s| format!("{s}\n"))
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        "vespdex-comparison.md",
+                        "Markdown",
+                        "md",
+                        crate::comparison::render_markdown(base, &comparison.report),
+                    )
+                };
+                if !body.is_empty()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(default_name)
+                        .add_filter(filter_label, &[ext])
+                        .save_file()
+                {
+                    self.message = Some(match crate::save_report_bytes(body.as_bytes(), &dest) {
+                        Ok(()) => (
+                            false,
+                            format!(
+                                "{}: {}",
+                                lang.text("Karşılaştırma kaydedildi", "Comparison exported"),
+                                dest.display()
+                            ),
+                        ),
+                        Err(err) => (
+                            true,
+                            format!(
+                                "{}: {err}",
+                                lang.text("Karşılaştırma kaydedilemedi", "Could not export diff")
+                            ),
+                        ),
+                    });
+                }
             }
         });
         let Some(comparison) = &mut self.comparison else {
