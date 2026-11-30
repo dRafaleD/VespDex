@@ -171,6 +171,10 @@ impl Workspace {
                             "    csv <file>      Write events to a new CSV file",
                         ),
                         self.text(
+                            "    jsonl <dosya>    Olayları yeni bir JSONL dosyasına yaz",
+                            "    jsonl <file>    Write events to a new JSONL file",
+                        ),
+                        self.text(
                             "    export <dosya>   Raporu yeni bir JSON dosyasına yaz",
                             "    export <file>   Write the report to a new JSON file",
                         ),
@@ -265,6 +269,14 @@ impl Workspace {
                 let csv = csv_export::encode(report, report.events.iter());
                 save_report_bytes(csv.as_bytes(), &path)?;
                 self.status = Some(self.text("CSV kaydedildi", "CSV saved").into());
+            }
+            "jsonl" => {
+                let path = path_argument(arg)?;
+                let report = self.report.as_ref().context("open <file> → analyze")?;
+                let refs: Vec<&crate::Event> = report.events.iter().collect();
+                let jsonl = crate::render_jsonl(&refs)?;
+                save_report_bytes(jsonl.as_bytes(), &path)?;
+                self.status = Some(self.text("JSONL kaydedildi", "JSONL saved").into());
             }
             "export" => {
                 let path = path_argument(arg)?;
@@ -1068,6 +1080,11 @@ mod tests {
         run_cmd(&mut ws, &format!("csv \"{}\"", csv_path.display())).unwrap();
         let csv = fs::read_to_string(&csv_path).unwrap();
         assert_eq!(csv.lines().count(), 5);
+
+        let jsonl_path = dir.path().join("events.jsonl");
+        run_cmd(&mut ws, &format!("jsonl \"{}\"", jsonl_path.display())).unwrap();
+        let jsonl = fs::read_to_string(&jsonl_path).unwrap();
+        assert_eq!(jsonl.lines().count(), 4);
 
         let baseline_path = dir.path().join("baseline.json");
         fs::write(
