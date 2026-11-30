@@ -68,9 +68,9 @@ struct Args {
     /// Compare the recording to a second JSON capture or report
     #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo", "list_processes"])]
     compare: Option<PathBuf>,
-    /// Merge events from a second JSON capture or report into one chronological capture
+    /// Merge events from one or more additional JSON captures or reports chronologically
     #[arg(long, value_name = "OTHER", conflicts_with_all = ["gui", "demo", "compare", "list_processes"])]
-    merge: Option<PathBuf>,
+    merge: Vec<PathBuf>,
     /// Output format (json preserves the complete asphdex-behavior-report v1 schema)
     #[arg(short, long, value_enum, default_value_t = CliFormat::Json, conflicts_with_all = ["gui", "validate", "list_processes"])]
     format: CliFormat,
@@ -1215,7 +1215,7 @@ fn main() -> Result<()> {
             );
             read_recording(&recording).context("unable to read recording")?
         };
-        if let Some(merge_path) = &args.merge {
+        for merge_path in &args.merge {
             let secondary =
                 read_recording(merge_path).context("unable to read recording to merge")?;
             primary = merge_captures(primary, secondary)?;

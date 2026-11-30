@@ -883,4 +883,31 @@ fn merges_two_captures_chronologically_and_deduplicates_process_starts() {
         .output()
         .unwrap();
     assert!(!mismatch.status.success());
+
+    // Multi-file merge (--merge b --merge c) combines all three recordings chronologically.
+    let sample_c = workspace.path().join("sample-c.json");
+    fs::write(
+        &sample_c,
+        format!(
+            r#"{{"schemaVersion":1,"caseId":"c","sampleSha256":"{}","source":"sinkhole","events":[{{"timestamp":"2026-11-30T10:05:00Z","kind":"dns-query","detail":"c3.invalid"}}]}}"#,
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    let multi = Command::new(env!("CARGO_BIN_EXE_vespdex"))
+        .arg(&sample_a)
+        .arg("--merge")
+        .arg(&sample_a)
+        .arg("--merge")
+        .arg(&sample_c)
+        .output()
+        .unwrap();
+    assert!(
+        multi.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    let multi_report: Value = serde_json::from_slice(&multi.stdout).unwrap();
+    assert_eq!(multi_report["events"].as_array().unwrap().len(), 1);
+    assert_eq!(multi_report["events"][0]["detail"], "c3.invalid");
 }
