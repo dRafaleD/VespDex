@@ -155,8 +155,8 @@ pub fn convert_xml_to_capture_json(xml: &str, process_guid: &str, case_id: &str)
         if let Some(map) = entry.as_object_mut() {
             // VespDex allows at most one `process-start` event per `processGuid`,
             // so ProcessTerminate (5), ImageLoaded (7), CreateRemoteThread (8),
-            // and ProcessAccess (10) record the GUID in detail instead.
-            if !matches!(event.id, 5 | 7 | 8 | 10) {
+            // ProcessAccess (10), and ProcessTampering (25) record the GUID in detail instead.
+            if !matches!(event.id, 5 | 7 | 8 | 10 | 25) {
                 map.insert("processGuid".to_owned(), json!(event.process_guid));
             }
             if event.id == 1
@@ -216,6 +216,38 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
                 detail.push_str(&format!(" [rule={rule}]"));
             }
             ("process-start", detail)
+        }
+        2 => {
+            let target = event
+                .fields
+                .get("TargetFilename")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() {
+                ("file-write", String::new())
+            } else {
+                let mut detail = format!("timestomp: {target}");
+                if let Some(created) = event
+                    .fields
+                    .get("CreationUtcTime")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" creation={created}"));
+                }
+                if let Some(prev) = event
+                    .fields
+                    .get("PreviousCreationUtcTime")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" prev={prev}"));
+                }
+                ("file-write", detail)
+            }
         }
         3 => {
             let ip = event
@@ -410,6 +442,52 @@ fn map_event_kind_and_detail(event: &ParsedSysmonEvent) -> Result<Option<(&'stat
             "dns-query",
             event.fields.get("QueryName").cloned().unwrap_or_default(),
         ),
+        23 | 26 => {
+            let target = event
+                .fields
+                .get("TargetFilename")
+                .map(String::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() {
+                ("file-write", String::new())
+            } else {
+                let mut detail = format!("file-delete: {target}");
+                if let Some(archived) = event
+                    .fields
+                    .get("Archived")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    detail.push_str(&format!(" archived={archived}"));
+                }
+                ("file-write", detail)
+            }
+        }
+        25 => {
+            let image = event
+                .fields
+                .get("Image")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let kind_tamper = event
+                .fields
+                .get("Type")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            (
+                "process-start",
+                format!(
+                    "process-tampering: {kind_tamper} {image} guid={}",
+                    event.process_guid
+                ),
+            )
+        }
         _ => return Ok(None),
     };
     let single_line = raw.1.replace(['\r', '\n', '\t'], " ").trim().to_owned();
@@ -461,7 +539,7 @@ fn parse_sysmon_events(xml: &str) -> Result<Vec<ParsedSysmonEvent>> {
     }
     ensure!(
         !events.is_empty(),
-        "no supported Sysmon events (Event ID 1, 3, 5, 7, 8, 10, 11, 12-14, 15, 17-18, 22) found in XML"
+        "no supported Sysmon events (Event ID 1, 2, 3, 5, 7, 8, 10, 11, 12-14, 15, 17-18, 22, 23, 25, 26) found in XML"
     );
     Ok(events)
 }
@@ -488,7 +566,7 @@ fn parse_single_event(block: &str) -> Result<Option<ParsedSysmonEvent>> {
     };
     if !matches!(
         id,
-        1 | 3 | 5 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 22
+        1 | 2 | 3 | 5 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 22 | 23 | 25 | 26
     ) {
         return Ok(None);
     }
@@ -923,5 +1001,67 @@ mod tests {
         assert!(evs[2].get("processGuid").is_none());
         assert_eq!(evs[3]["kind"], "file-write");
         assert!(evs[3]["detail"].as_str().unwrap().contains("ads-stream:"));
+    }
+
+    #[test]
+    fn converts_sysmon_event_ids_2_23_25_26() {
+        let xml = r#"<Events>
+  <Event>
+    <System><EventID>1</EventID><TimeCreated SystemTime="2026-11-30T12:00:00Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddd1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Temp\hollow.exe</Data>
+      <Data Name="Hashes">SHA256=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>2</EventID><TimeCreated SystemTime="2026-11-30T12:00:01Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddd1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetFilename">C:\Temp\dropped.dll</Data>
+      <Data Name="CreationUtcTime">2020-01-01 00:00:00.000</Data>
+      <Data Name="PreviousCreationUtcTime">2026-11-30 12:00:01.000</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>23</EventID><TimeCreated SystemTime="2026-11-30T12:00:02Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddd1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="TargetFilename">C:\Temp\dropped.dll</Data>
+      <Data Name="Archived">true</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System><EventID>25</EventID><TimeCreated SystemTime="2026-11-30T12:00:03Z"/></System>
+    <EventData>
+      <Data Name="ProcessGuid">{dddd1111-1111-1111-1111-111111111111}</Data>
+      <Data Name="Image">C:\Windows\System32\svchost.exe</Data>
+      <Data Name="Type">Image is replaced</Data>
+    </EventData>
+  </Event>
+</Events>"#;
+        let json = convert_xml_to_capture_json(
+            xml,
+            "dddd1111-1111-1111-1111-111111111111",
+            "sysmon-tamper-case",
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let evs = val["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 4);
+        assert!(evs[1]["detail"].as_str().unwrap().starts_with("timestomp:"));
+        assert!(
+            evs[2]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("file-delete:")
+        );
+        assert!(
+            evs[3]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("process-tampering:")
+        );
+        assert!(evs[3].get("processGuid").is_none());
     }
 }

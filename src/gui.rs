@@ -1379,6 +1379,84 @@ impl Workspace {
                 ui.add_space(12.0);
                 coverage(ui);
             }
+            ui.add_space(12.0);
+            palette.panel(palette.surface, 16, 14).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let event_refs: Vec<&_> = report.events.iter().collect();
+                let stats = crate::compute_stats(report, &event_refs);
+                ui.horizontal(|ui| {
+                    ui.strong(lang.text(
+                        "Telemetri istatistikleri (nötr)",
+                        "Telemetry statistics (neutral)",
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(lang.text("Kopyala", "Copy stats"))
+                            .clicked()
+                        {
+                            let body = crate::render_stats(report, &event_refs, false);
+                            ui.ctx().copy_text(body);
+                            self.message = Some((
+                                false,
+                                lang.text(
+                                    "Telemetri istatistikleri panoya kopyalandı.",
+                                    "Telemetry statistics copied to clipboard.",
+                                )
+                                .to_string(),
+                            ));
+                        }
+                        if ui
+                            .small_button(lang.text("Kaydet (.txt)", "Save (.txt)"))
+                            .clicked()
+                            && let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name("vespdex-stats.txt")
+                                .add_filter("Text", &["txt"])
+                                .save_file()
+                        {
+                            let body = crate::render_stats(report, &event_refs, false);
+                            self.message =
+                                Some(match crate::save_report_bytes(body.as_bytes(), &dest) {
+                                    Ok(()) => (
+                                        false,
+                                        format!(
+                                            "{}: {}",
+                                            lang.text("İstatistik kaydedildi", "Stats saved"),
+                                            dest.display()
+                                        ),
+                                    ),
+                                    Err(err) => (
+                                        true,
+                                        format!(
+                                            "{}: {err}",
+                                            lang.text(
+                                                "İstatistik kaydedilemedi",
+                                                "Could not save stats"
+                                            )
+                                        ),
+                                    ),
+                                });
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "{}: {} ({}: {}, {}: {})",
+                    lang.text("Olay dağılımı", "Event attribution"),
+                    stats.total,
+                    lang.text("sürece bağlı", "attributed"),
+                    stats.attributed,
+                    lang.text("ilişkisiz", "unattributed"),
+                    stats.unattributed
+                ));
+                if !stats.top_processes.is_empty() {
+                    ui.add_space(6.0);
+                    ui.strong(lang.text("En aktif süreçler", "Top active processes"));
+                    for (guid, count, image) in stats.top_processes.iter().take(5) {
+                        let short = &guid[..guid.len().min(8)];
+                        ui.monospace(format!("{short}  {count:>4}  {image}"));
+                    }
+                }
+            });
             if open_timeline {
                 self.view = View::Timeline;
             }

@@ -25,6 +25,7 @@ const REPORT_KIND: &str = "asphdex-behavior-report";
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliFormat {
     Json,
+    Jsonl,
     Csv,
     Summary,
     Md,
@@ -598,13 +599,72 @@ fn render_summary(report: &Report, events: &[&Event], filtered: bool, markdown: 
     out
 }
 
-pub(crate) fn render_stats(report: &Report, events: &[&Event], filtered: bool) -> String {
-    use std::fmt::Write as _;
+pub(crate) struct TelemetryStats<'a> {
+    pub(crate) total: usize,
+    pub(crate) attributed: usize,
+    pub(crate) unattributed: usize,
+    pub(crate) observed_span: Option<(&'a str, &'a str)>,
+    pub(crate) kind_counts: Vec<(EventKind, usize, f64)>,
+    pub(crate) top_processes: Vec<(&'a str, usize, &'a str)>,
+}
 
-    let mut out = String::new();
+pub(crate) fn compute_stats<'a>(report: &'a Report, events: &[&'a Event]) -> TelemetryStats<'a> {
     let total = events.len();
     let attributed = events.iter().filter(|e| e.process_guid.is_some()).count();
     let unattributed = total.saturating_sub(attributed);
+    let observed_span = match (events.first(), events.last()) {
+        (Some(first), Some(last)) => Some((first.timestamp.as_str(), last.timestamp.as_str())),
+        _ => None,
+    };
+    let mut raw_kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut per_proc: BTreeMap<&str, usize> = BTreeMap::new();
+    for ev in events {
+        *raw_kinds.entry(ev.kind.key()).or_insert(0) += 1;
+        if let Some(guid) = ev.process_guid.as_deref() {
+            *per_proc.entry(guid).or_insert(0) += 1;
+        }
+    }
+    let kind_counts = EventKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let count = raw_kinds.get(kind.key()).copied().unwrap_or(0);
+            let pct = if total > 0 {
+                (count as f64) * 100.0 / (total as f64)
+            } else {
+                0.0
+            };
+            (kind, count, pct)
+        })
+        .collect();
+    let mut ranked: Vec<(&str, usize)> = per_proc.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let top_processes = ranked
+        .into_iter()
+        .take(10)
+        .map(|(guid, count)| {
+            let image = report
+                .processes
+                .get(guid)
+                .and_then(|s| s.image.as_deref())
+                .unwrap_or("(no recorded process-start)");
+            (guid, count, image)
+        })
+        .collect();
+    TelemetryStats {
+        total,
+        attributed,
+        unattributed,
+        observed_span,
+        kind_counts,
+        top_processes,
+    }
+}
+
+pub(crate) fn render_stats(report: &Report, events: &[&Event], filtered: bool) -> String {
+    use std::fmt::Write as _;
+
+    let stats = compute_stats(report, events);
+    let mut out = String::new();
     let _ = writeln!(
         out,
         "VespDex Telemetry Statistics · case={} sha256={} source={}",
@@ -613,14 +673,14 @@ pub(crate) fn render_stats(report: &Report, events: &[&Event], filtered: bool) -
     let _ = writeln!(
         out,
         "events={}{} attributed={} unattributed={} processes={} completeness={}",
-        total,
+        stats.total,
         if filtered {
             format!("/{}", report.events.len())
         } else {
             String::new()
         },
-        attributed,
-        unattributed,
+        stats.attributed,
+        stats.unattributed,
         report.processes.len(),
         report.coverage.completeness
     );
@@ -629,41 +689,16 @@ pub(crate) fn render_stats(report: &Report, events: &[&Event], filtered: bool) -
         "coverage: missing_start={} unseen_parent={}",
         report.coverage.processes_without_start, report.coverage.processes_with_unseen_parent
     );
-    if let (Some(first), Some(last)) = (events.first(), events.last()) {
-        let _ = writeln!(
-            out,
-            "observed_span: {} .. {}",
-            first.timestamp, last.timestamp
-        );
-    }
-    let mut kind_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut per_proc: BTreeMap<&str, usize> = BTreeMap::new();
-    for ev in events {
-        *kind_counts.entry(ev.kind.key()).or_insert(0) += 1;
-        if let Some(guid) = ev.process_guid.as_deref() {
-            *per_proc.entry(guid).or_insert(0) += 1;
-        }
+    if let Some((first, last)) = stats.observed_span {
+        let _ = writeln!(out, "observed_span: {first} .. {last}");
     }
     let _ = writeln!(out, "kinds:");
-    for kind in EventKind::ALL {
-        let count = kind_counts.get(kind.key()).copied().unwrap_or(0);
-        let pct = if total > 0 {
-            (count as f64) * 100.0 / (total as f64)
-        } else {
-            0.0
-        };
+    for (kind, count, pct) in &stats.kind_counts {
         let _ = writeln!(out, "  {:<20} {:>5} ({pct:>5.1}%)", kind.key(), count);
     }
-    if !per_proc.is_empty() {
-        let mut ranked: Vec<(&str, usize)> = per_proc.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    if !stats.top_processes.is_empty() {
         let _ = writeln!(out, "top_processes:");
-        for (guid, count) in ranked.into_iter().take(10) {
-            let image = report
-                .processes
-                .get(guid)
-                .and_then(|s| s.image.as_deref())
-                .unwrap_or("(no recorded process-start)");
+        for (guid, count, image) in &stats.top_processes {
             let short = &guid[..guid.len().min(8)];
             let _ = writeln!(out, "  {short}  {count:>5}  {image}");
         }
@@ -673,6 +708,15 @@ pub(crate) fn render_stats(report: &Report, events: &[&Event], filtered: bool) -
         "Neutral telemetry statistics; provides no malware verdict."
     );
     out
+}
+
+pub(crate) fn render_jsonl(events: &[&Event]) -> Result<String> {
+    let mut out = String::new();
+    for event in events {
+        out.push_str(&serde_json::to_string(event)?);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn write_output(bytes: &[u8], destination: Option<&PathBuf>) -> Result<()> {
@@ -1085,6 +1129,10 @@ fn main() -> Result<()> {
             } else {
                 io::stdout().lock().write_all(&encoded_report(&report)?)?;
             }
+        }
+        CliFormat::Jsonl => {
+            let jsonl = render_jsonl(&matching_events)?;
+            write_output(jsonl.as_bytes(), args.output.as_ref())?;
         }
         CliFormat::Csv => {
             let csv = csv_export::encode(&report, matching_events.into_iter());
