@@ -16,6 +16,10 @@
 
 VespDex reads recorded activity and can collect a time window from an existing local Sysmon log. It does not launch samples. Event counts describe the available recording, and the report provides no malware verdict.
 
+<p align="center">
+  <img src="assets/vespdex-gui-demo.png" alt="VespDex Windows desktop UI displaying runtime behavior summary, recorded process tree, and event coverage bars" width="100%">
+</p>
+
 ## Install
 
 ### Windows x64 portable package

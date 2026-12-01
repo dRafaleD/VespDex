@@ -16,6 +16,10 @@
 
 VespDex kaydedilmiş etkinliği okur. Mevcut yerel Sysmon günlüğünden bir zaman aralığı da toplayabilir. Örnekleri başlatmaz. Olay sayıları kaydın kapsamını gösterir ve rapor zararlı yazılım kararı vermez.
 
+<p align="center">
+  <img src="assets/vespdex-gui-demo.png" alt="VespDex Windows masaüstü arayüzünde davranış özeti, süreç ağacı ve olay kayıt kapsamı" width="100%">
+</p>
+
 ## Kurulum
 
 ### Windows x64 taşınabilir paket
