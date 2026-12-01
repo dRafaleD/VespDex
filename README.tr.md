@@ -50,6 +50,9 @@ Windows’ta `vespdex --gui` ile aç. Üst menüden **Türkçe** veya **English*
 | Etkileşimli terminali aç | `vespdex` |
 | Sentetik raporu JSON olarak yazdır | `vespdex --demo` |
 | Kaydı analiz et ve raporu kaydet | `vespdex capture.json --output behavior.json` |
+| Birden çok kaydı kronolojik birleştir | `vespdex base.json --merge ek1.json --merge ek2.json --output merged.json` |
+| Süreç alt ağacını JSONL / Tree / DOT dışa aktar | `vespdex capture.json --process <GUID> --subtree --format jsonl` |
+| Kayıtları JSON, Markdown veya Özet karşılaştır | `vespdex base.json --compare other.json --format md` |
 | Kaydedilen davranış raporunu yeniden aç | `vespdex behavior.json` |
 
 Masaüstünde **Ctrl+O** kayıt açar, **Ctrl+F** aramaya odaklanır, **Ctrl+S** raporu kaydeder ve **Esc** süren içe aktarmayı iptal eder. Terminalde `help` ile komutları görebilir, `lang tr` veya `lang en` ile dili değiştirebilirsin.
@@ -67,7 +70,7 @@ Süreç ağacını ve beş olay türünü incelemek için [review-baseline.json]
 
 ### Sysmon kayıtları
 
-Dışa aktarılmış EVTX dosyasını açmak için yerel Sysmon kurulumu gerekmez. Kayıt, seçilecek sürece ait Sysmon olay kimliği 1’i ve `Hashes` alanında SHA-256 değerini içermelidir. Desteklenen olaylar süreç başlangıcı (1), ağ bağlantısı (3), dosya oluşturma veya üzerine yazma (11), kayıt defteri değeri ayarlama (13) ve DNS sorgusudur (22).
+Dışa aktarılmış EVTX/XML dosyasını açmak için yerel Sysmon kurulumu gerekmez. Kayıt, seçilecek sürece ait Sysmon olay kimliği 1’i ve `Hashes` alanında SHA-256 değerini içermelidir. Nötr eşleme Sysmon olayları `1` (`CommandLine`/`RuleName`), `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`, `10`, `11`, `12..14`, `15`, `16`, `17/18`, `19..21`, `22`, `23/26`, `24`, `25` ve `27..29` olaylarını kapsar.
 
 PowerShell bağdaştırıcısı, EVTX’i dönüştürür ve önceden yapılandırılmış yerel Sysmon günlüğünden sınırlı bir zaman aralığı okur. [Dışa aktarılmış kayıt ve canlı toplama komutları](README.md#sysmon-recordings) kaynak dizininden PowerShell 7+ ile çalıştırılır. Raporun kapsamını gözlem aralığı, günlüğün saklama süresi ve Sysmon ayarları belirler. [Microsoft Sysmon belgesi](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon)
 

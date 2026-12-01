@@ -50,6 +50,9 @@ On Windows, run `vespdex --gui`. Use the header language menu to choose **Englis
 | Open the interactive terminal workspace | `vespdex` |
 | Print the synthetic report as JSON | `vespdex --demo` |
 | Analyze a capture and save a JSON report | `vespdex capture.json --output behavior.json` |
+| Merge multiple captures chronologically | `vespdex base.json --merge extra1.json --merge extra2.json --output merged.json` |
+| Export a process subtree as JSONL / Tree / DOT | `vespdex capture.json --process <GUID> --subtree --format jsonl` |
+| Compare recordings as JSON, Markdown or Summary | `vespdex base.json --compare other.json --format md` |
 | Reopen a saved behavior report | `vespdex behavior.json` |
 
 In the desktop, **Ctrl+O** opens a recording, **Ctrl+F** focuses timeline search, **Ctrl+S** saves the report, and **Esc** cancels an active import. In the terminal workspace, use `help` to list commands and `lang tr` or `lang en` to switch languages.
@@ -67,7 +70,7 @@ Open [review-baseline.json](examples/review-baseline.json) to explore a process 
 
 ### Sysmon recordings
 
-The desktop can open exported EVTX files on Windows without a local Sysmon installation. The recording needs Event ID 1 for the process you select, with a SHA-256 value in the `Hashes` field. Supported events are process creation (1), network connection (3), file creation or overwrite (11), registry value set (13), and DNS query (22).
+The desktop and CLI can open exported Sysmon EVTX/XML files on Windows without a local Sysmon installation. The recording needs Event ID 1 for the process you select, with a SHA-256 value in the `Hashes` field. Neutral mapping covers Event IDs `1` (`CommandLine`, `RuleName`), `2` (`FileCreateTime`), `3` (`NetworkConnect`), `4` (`SysmonState`), `5` (`ProcessTerminate`), `6` (`DriverLoad`), `7` (`ImageLoad`), `8` (`CreateRemoteThread`), `9` (`RawAccessRead`), `10` (`ProcessAccess`), `11` (`FileCreate`), `12..14` (`RegistryEvent`), `15` (`FileCreateStreamHash`), `16` (`SysmonConfigChange`), `17/18` (`PipeEvent`), `19..21` (`WmiEvent`), `22` (`DnsQuery`), `23/26` (`FileDelete`), `24` (`ClipboardChange`), `25` (`ProcessTampering`), and `27..29` (`FileBlock*`/`FileExecDetected`).
 
 The included PowerShell adapter also converts an EVTX file or reads a bounded time window from the local Sysmon channel. For live collection, Sysmon must already be configured on the analysis machine. Use the recorded process GUID and a start time before its creation. Run these examples in PowerShell 7+ from the source checkout:
 

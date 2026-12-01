@@ -569,6 +569,21 @@ impl Workspace {
                 right as isize - left as isize
             ));
         }
+        lines.push(format!(
+            "    {:<20} {} -> {} ({:+})",
+            self.text("Süreci bilinmeyen", "Unattributed"),
+            base.unattributed_event_count,
+            other.unattributed_event_count,
+            other.unattributed_event_count as isize - base.unattributed_event_count as isize
+        ));
+        lines.push(format!(
+            "    {:<20} {}/{} -> {}/{}",
+            self.text("Başlangıç/Üst yok", "Missing start/parent"),
+            base.coverage.processes_without_start,
+            base.coverage.processes_with_unseen_parent,
+            other.coverage.processes_without_start,
+            other.coverage.processes_with_unseen_parent,
+        ));
         let deltas = comparison::compute_process_deltas(base, &other);
         if !deltas.is_empty() {
             lines.push(String::new());
@@ -1075,6 +1090,13 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|l| l.contains("Total events: 4 -> 6"))
+        );
+        assert!(
+            ws.body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("Unattributed"))
         );
 
         run_cmd(&mut ws, &format!("csv \"{}\"", csv_path.display())).unwrap();
