@@ -6,7 +6,7 @@
 
 **Rust ile yazılmış, yerel çalışan bir çalışma zamanı telemetrisi analiz aracı.** VespDex, Windows Sysmon kayıtlarını ve v1 JSON telemetrisini aranabilir bir olay zaman çizelgesine, süreç ağacına ve taşınabilir davranış raporuna dönüştürür.
 
-[Windows x64 indir](https://github.com/dRafaleD/VespDex/releases/tag/v0.3.0-rc.1) · [English](README.md) · [Rapor biçimi v1](docs/BEHAVIOR_REPORT_V1.md) · [Değişiklikler](CHANGELOG.md) · [ISC Lisansı](LICENSE)
+[Windows x64 indir](https://github.com/dRafaleD/VespDex/releases/tag/v0.3.0-rc.1) · [English](README.md) · [Rapor biçimi v1](docs/BEHAVIOR_REPORT_V1.md) · [Güvenlik](SECURITY.md) · [Değişiklikler](CHANGELOG.md) · [ISC Lisansı](LICENSE)
 
 ## Neler yapabilirsin?
 
